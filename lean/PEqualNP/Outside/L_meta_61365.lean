@@ -1,0 +1,179 @@
+import Mathlib
+import PEqualNP.Defs
+
+namespace PEqualNP.Outside.L_meta_61365
+
+abbrev Cell := Fin 5 × Fin 5
+abbrev G := Set Cell × Set Cell × Bool
+def step (A : Set (Set Cell)) (g : G) : Set (Set Cell) :=
+  A ∪ {z | g.1 ∈ A ∧ g.2.1 ∈ A ∧ z = (if g.2.2 then g.1 ∩ g.2.1 else g.1 ∪ g.2.1)}
+def Closed (P : Set Cell → Prop) : Prop := ∀ a b, P a → P b → P (a ∩ b) ∧ P (a ∪ b)
+def RowSet (t : Set Cell) : Prop := ∃ a : Set (Fin 5), t = {p | p.1 ∈ a}
+def ColSet (t : Set Cell) : Prop := ∃ a : Set (Fin 5), t = {p | p.2 ∈ a}
+def Free : Set (Set Cell) := {t | RowSet t ∨ ColSet t}
+
+open Classical in
+lemma frontier : ∀ (gs : List G) (A : Set (Set Cell)) (W : Finset (Set Cell)),
+    (∀ w ∈ W, w ∈ gs.foldl step A) →
+    ∃ V : Finset (Set Cell), (∀ v ∈ V, v ∈ A) ∧ V.card ≤ W.card + gs.length ∧
+      ∀ P, Closed P → (∀ v ∈ V, P v) → ∀ w ∈ W, P w := by
+  intro gs
+  induction gs with
+  | nil =>
+    intro A W h
+    exact ⟨W, h, by simp, fun _ _ hv => hv⟩
+  | cons g gs ih =>
+    intro A W h
+    obtain ⟨V, hVA, hcard, hP⟩ := ih (step A g) W h
+    set out : Set Cell := if g.2.2 then g.1 ∩ g.2.1 else g.1 ∪ g.2.1 with hout
+    have old : ∀ v ∈ V, v ≠ out → v ∈ A := by
+      intro v hv hne
+      rcases hVA v hv with h1 | ⟨_, _, h3⟩
+      · exact h1
+      · exact absurd h3 hne
+    by_cases hc : out ∈ V ∧ out ∉ A
+    · have inputs : g.1 ∈ A ∧ g.2.1 ∈ A := by
+        rcases hVA out hc.1 with h1 | ⟨h1, h2, _⟩
+        · exact absurd h1 hc.2
+        · exact ⟨h1, h2⟩
+      refine ⟨insert g.1 (insert g.2.1 (V.erase out)), ?_, ?_, ?_⟩
+      · intro v hv
+        simp only [Finset.mem_insert, Finset.mem_erase] at hv
+        rcases hv with rfl | rfl | ⟨hne, hv⟩
+        · exact inputs.1
+        · exact inputs.2
+        · exact old v hv hne
+      · have h1 := Finset.card_insert_le g.1 (insert g.2.1 (V.erase out))
+        have h2 := Finset.card_insert_le g.2.1 (V.erase out)
+        have h3 := Finset.card_erase_add_one hc.1
+        simp only [List.length_cons]
+        omega
+      · intro P hclosed hv
+        refine hP P hclosed ?_
+        intro v hvV
+        by_cases he : v = out
+        · have h1 := hv g.1 (by simp)
+          have h2 := hv g.2.1 (by simp)
+          rw [he, hout]
+          split
+          · exact (hclosed _ _ h1 h2).1
+          · exact (hclosed _ _ h1 h2).2
+        · exact hv v (by simp [he, hvV])
+    · refine ⟨V, ?_, ?_, hP⟩
+      · intro v hv
+        by_cases he : v = out
+        · by_contra hn
+          exact hc ⟨he ▸ hv, he ▸ hn⟩
+        · exact old v hv he
+      · simp only [List.length_cons]
+        omega
+
+set_option maxRecDepth 100000 in
+set_option maxHeartbeats 2000000 in
+lemma four : ∀ v : Fin 4 → Bool × Bool × Bool, ∃ k l : Fin 4, k ≠ l ∧
+    ((v k).1 = true → (v l).1 = true) ∧ ((v k).2.1 = true → (v l).2.1 = true) ∧
+    ((v k).2.2 = true → (v l).2.2 = true) := by
+  decide +kernel
+
+open Classical in
+lemma axis (m : Fin 5 → Fin 5 → Cell) (S V : Finset (Set Cell)) (T : Set Cell) (hS : S.card ≤ 3)
+    (mine : ∀ s ∈ S, ∀ i j j', m i j ∈ s ↔ m i j' ∈ s)
+    (other : ∀ s ∈ V, s ∉ S → ∀ i i' j, m i j ∈ s ↔ m i' j ∈ s)
+    (use : ∀ P, Closed P → (∀ v ∈ V, P v) → P T)
+    (r : Fin 4 → Fin 5) (inc : ∀ k l, k ≠ l → ∃ j, m (r k) j ∈ T ∧ m (r l) j ∉ T) : False := by
+  set t : ℕ → Set Cell := fun n => S.toList.getD n ∅ with ht
+  have tind : ∀ n i j j', m i j ∈ t n ↔ m i j' ∈ t n := by
+    intro n i j j'
+    by_cases hn : n < S.toList.length
+    · have : t n ∈ S := by
+        simp only [ht, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hn, Option.getD_some]
+        exact Finset.mem_toList.mp (List.getElem_mem hn)
+      exact mine _ this i j j'
+    · simp [ht, List.getD_eq_getElem?_getD, List.getElem?_eq_none (Nat.le_of_not_lt hn)]
+  obtain ⟨k, l, hkl, h0, h1, h2⟩ := four (fun k =>
+    (decide (m (r k) 0 ∈ t 0), decide (m (r k) 0 ∈ t 1), decide (m (r k) 0 ∈ t 2)))
+  simp only [decide_eq_true_eq] at h0 h1 h2
+  have low : ∀ s ∈ S, ∀ j, m (r k) j ∈ s → m (r l) j ∈ s := by
+    intro s hs j hj
+    obtain ⟨n, hn, hget⟩ := List.getElem_of_mem (Finset.mem_toList.mpr hs)
+    have hs' : t n = s := by
+      simp only [ht, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hn, Option.getD_some, hget]
+    have hn3 : n < 3 := lt_of_lt_of_le hn (by simpa using hS)
+    have a : m (r k) 0 ∈ t n := (tind n (r k) j 0).mp (hs' ▸ hj)
+    have b : m (r l) 0 ∈ t n := by
+      have cases3 : n = 0 ∨ n = 1 ∨ n = 2 := by omega
+      rcases cases3 with rfl | rfl | rfl
+      · exact h0 a
+      · exact h1 a
+      · exact h2 a
+    exact hs' ▸ (tind n (r l) 0 j).mp b
+  have good : ∀ j, m (r k) j ∈ T → m (r l) j ∈ T := by
+    refine use (fun z => ∀ j, m (r k) j ∈ z → m (r l) j ∈ z) ?_ ?_
+    · intro a b ha hb
+      exact ⟨fun j h => ⟨ha j h.1, hb j h.2⟩, fun j h => h.imp (ha j) (hb j)⟩
+    · intro v hv j hj
+      by_cases hs : v ∈ S
+      · exact low v hs j hj
+      · exact (other v hv hs (r k) (r l) j).mp hj
+  obtain ⟨j, hin, hout⟩ := inc k l hkl
+  exact hout (good j hin)
+
+open Classical in
+lemma impossible (gs : List G) (hlen : gs.length ≤ 6) (T : Set Cell) (hT : T ∈ gs.foldl step Free)
+    (r c : Fin 4 → Fin 5)
+    (incR : ∀ k l, k ≠ l → ∃ j, ((r k, j) : Cell) ∈ T ∧ ((r l, j) : Cell) ∉ T)
+    (incC : ∀ k l, k ≠ l → ∃ i, ((i, c k) : Cell) ∈ T ∧ ((i, c l) : Cell) ∉ T) : False := by
+  obtain ⟨V, hVF, hcard, hP⟩ := frontier gs Free {T} (by simpa using hT)
+  have use : ∀ P, Closed P → (∀ v ∈ V, P v) → P T := fun P h1 h2 => hP P h1 h2 T (by simp)
+  have hV : V.card ≤ 7 := by
+    simp only [Finset.card_singleton] at hcard
+    omega
+  have split := Finset.card_filter_add_card_filter_not (s := V) RowSet
+  have colOf : ∀ s ∈ V, ¬ RowSet s → ColSet s := fun s hs hn => (hVF s hs).resolve_left hn
+  have rowInd : ∀ s, RowSet s → ∀ (i : Fin 5) (j j' : Fin 5), ((i, j) : Cell) ∈ s ↔ ((i, j') : Cell) ∈ s := by
+    rintro s ⟨a, rfl⟩ i j j'
+    exact Iff.rfl
+  have colInd : ∀ s, ColSet s → ∀ (j : Fin 5) (i i' : Fin 5), ((i, j) : Cell) ∈ s ↔ ((i', j) : Cell) ∈ s := by
+    rintro s ⟨a, rfl⟩ j i i'
+    exact Iff.rfl
+  by_cases h : (V.filter RowSet).card ≤ 3
+  · refine axis (fun i j => (i, j)) (V.filter RowSet) V T h ?_ ?_ use r incR
+    · intro s hs i j j'
+      exact rowInd s (Finset.mem_filter.mp hs).2 i j j'
+    · intro s hs hns i i' j
+      have : ¬ RowSet s := fun hr => hns (Finset.mem_filter.mpr ⟨hs, hr⟩)
+      exact colInd s (colOf s hs this) j i i'
+  · have h' : (V.filter (fun s => ¬ RowSet s)).card ≤ 3 := by omega
+    refine axis (fun j i => (i, j)) (V.filter (fun s => ¬ RowSet s)) V T h' ?_ ?_ use c incC
+    · intro s hs j i i'
+      obtain ⟨h1, h2⟩ := Finset.mem_filter.mp hs
+      exact colInd s (colOf s h1 h2) j i i'
+    · intro s hs hns j j' i
+      have : RowSet s := by
+        by_contra hn
+        exact hns (Finset.mem_filter.mpr ⟨hs, hn⟩)
+      exact rowInd s this i j j'
+
+def rr : Fin 4 → Fin 5 := ![0, 1, 2, 3]
+def cc : Fin 4 → Fin 5 := ![0, 1, 2, 3]
+
+lemma rowBits : ∀ k l : Fin 4, k ≠ l → ∃ j : Fin 5,
+    Nat.testBit 32056483 (5 * (rr k).val + j.val) = true ∧ ¬ Nat.testBit 32056483 (5 * (rr l).val + j.val) = true := by
+  decide +kernel
+
+lemma colBits : ∀ k l : Fin 4, k ≠ l → ∃ i : Fin 5,
+    Nat.testBit 32056483 (5 * i.val + (cc k).val) = true ∧ ¬ Nat.testBit 32056483 (5 * i.val + (cc l).val) = true := by
+  decide +kernel
+
+end PEqualNP.Outside.L_meta_61365
+
+open PEqualNP.Outside.L_meta_61365 in
+theorem PEqualNP.Outside.L_meta_61365 : ¬ (∃ gs : List ((Set (Fin 5 × Fin 5)) × (Set (Fin 5 × Fin 5)) × Bool),
+  gs.length ≤ 6 ∧
+  {p : Fin 5 × Fin 5 | Nat.testBit 32056483 (5 * p.1.val + p.2.val) = true} ∈
+    gs.foldl
+      (fun (A : Set (Set (Fin 5 × Fin 5))) (g : (Set (Fin 5 × Fin 5)) × (Set (Fin 5 × Fin 5)) × Bool) =>
+        A ∪ {z | g.1 ∈ A ∧ g.2.1 ∈ A ∧ z = (if g.2.2 then g.1 ∩ g.2.1 else g.1 ∪ g.2.1)})
+      {t | (∃ a : Set (Fin 5), t = {p | p.1 ∈ a}) ∨ (∃ a : Set (Fin 5), t = {p | p.2 ∈ a})}) := by
+  rintro ⟨gs, hlen, hmem⟩
+  exact impossible gs hlen _ hmem rr cc rowBits colBits
