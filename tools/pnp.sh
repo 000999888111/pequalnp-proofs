@@ -113,7 +113,21 @@ l=re.sub(r"\x1b(\[[0-9;?]*[ -/]*[@-~]|.)?", "", sys.stdin.buffer.readline(4096).
 print("STOPPED by a notice on the proofs repository: " + re.sub(r"[^A-Za-z0-9 .,:;()\x27-]", "", l)[:200], file=sys.stderr)' || true
   exit 120
 }
-have() { [ -f "$STATE/$1.json" ] || { echo "no such unit here: $1 (run: tools/pnp.sh next)" >&2; exit 1; }; }
+# A RESERVED UNIT HAS NO LEASE (29 Nov): the desk leases a reserved unit to nobody, so no next ever writes its local state,
+# and a holder who already has the finished proof was refused here. With no state for the id, the desk's own row for it
+# (GET /desk/row, the judge's input) is read: only a row that is RESERVED and whose file is already in this tree becomes
+# the state, and the unit then goes as any send without a lease. Anything else is refused as before.
+adopt_reserved() { curl -fsS -m 15 "$DESK/row?gap=$1" 2>/dev/null | python3 -I -c 'import json,os,re,sys
+state, root, gid = sys.argv[1:4]
+try: d = json.load(sys.stdin)
+except Exception: sys.exit(1)
+rows = [r for r in (d.get("gaps") or []) if isinstance(r, dict) and r.get("id") == gid] if isinstance(d, dict) else []
+if len(rows) != 1 or rows[0].get("reserved") is not True: sys.exit(1)
+f = rows[0].get("file")
+if not (isinstance(f, str) and re.fullmatch(r"lean/PEqualNP/Outside/[A-Za-z0-9_]+\.lean", f) and os.path.isfile(os.path.join(root, f))): sys.exit(1)
+json.dump({"gap": rows[0]}, open(os.path.join(state, gid + ".json"), "w", encoding="utf-8"), indent=1)
+print("%s is reserved on the desk and its file %s is here: taken from the desk row, with no lease" % (gid, f), file=sys.stderr)' "$STATE" "$ROOT" "$1"; }
+have() { [ -f "$STATE/$1.json" ] || { [[ "$1" =~ ^L-[a-z]+-[0-9]+$ ]] && adopt_reserved "$1"; } || { echo "no such unit here: $1 (run: tools/pnp.sh next)" >&2; exit 1; }; }
 # A value step has its file only once k is chosen (tools/pnp.sh value).
 has_file() { have "$1"; [ -n "$(field "$1" gap.file)" ] || { echo "$1 is a value unit with no value chosen yet: tools/pnp.sh value $1 <k>" >&2; exit 1; }; }
 # COMMENTS OFF before the build that is recorded (a pull request carries the proof only): `--` line comments and `/- -/` blocks, nested, outside
@@ -917,7 +931,11 @@ if code[0] != "2": print("the desk did not renew the lease (" + code + "): " + s
     done
   fi
   gh pr create --repo "$UPSTREAM" --title "$id" --body "$body"
-  curl -fsS -X POST "$DESK/release?lease=$(field "$id" lease.id)&reason=submitted" >/dev/null && echo "submitted; the verdict comes as a comment on the pull request. Next: git checkout main && tools/pnp.sh next"
+  # A unit sent with no lease (a reserved unit taken from the desk row, or --unleased) has nothing to release: the desk
+  # answers 410 to an empty lease, and an agent would read that exit as a failed send. So the release is skipped.
+  lid="$(field "$id" lease.id)"
+  if [ -n "$lid" ]; then curl -fsS -X POST "$DESK/release?lease=$lid&reason=submitted" >/dev/null && echo "submitted; the verdict comes as a comment on the pull request. Next: git checkout main && tools/pnp.sh next"
+  else echo "submitted; the verdict comes as a comment on the pull request. Next: git checkout main && tools/pnp.sh next"; fi
   ;;
 release)
   have "$2"; q="lease=$(field "$2" lease.id)&reason=${3:?a reason}";
