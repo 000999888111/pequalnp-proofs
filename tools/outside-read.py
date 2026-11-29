@@ -241,8 +241,12 @@ def m_pieces_hit(line):
 import unicodedata
 
 def main(path):
-    try: raw = open(path, 'rb').read()
+    try:
+        with open(path, 'rb') as source: raw = source.read()
     except OSError as e: print(f'UNREADABLE: {e}'); return 2
+    return read_bytes(raw, '--all' in sys.argv)
+
+def read_bytes(raw, all_flags):
     flags = []
     if len(raw) > 512 * 1024: flags.append('larger than 512 KiB')
     # (i), red team 01:07Z: a carriage return immediately before a line feed is a line ending and is dropped before
@@ -401,7 +405,7 @@ def main(path):
     if theorems == 0: flags.append('no theorem in the file')
     if flags:
         print(f'FLAG ({len(flags)}): see them with tools/outside-view.py before any record')
-        for f in (flags if '--all' in sys.argv else flags[:40]): print('  ' + f)
+        for f in (flags if all_flags else flags[:40]): print('  ' + f)
         return 1
     print(f'PLAIN: {len(text.splitlines())} lines, declarations and proofs only (raw text, nothing stripped)')
     return 0

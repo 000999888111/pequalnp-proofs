@@ -191,7 +191,7 @@ class RecordBlock(unittest.TestCase):
         if out is None: put(go, '')
         script = 'set -eu\nverdict=ACCEPTED\nlast="ACCEPTED (check) fine"\nfile=lean/PEqualNP/Outside/L_x_1.lean\nchildren=0\n' + self.block() + '\necho NOT-REACHED; exit 9\n'
         env = {**os.environ, 'PATH': path, 'READ': read, 'W': d, 'RUNNER_TEMP': d, 'PR': '41', 'GAP': 'L-x-1', 'GITHUB_OUTPUT': go,
-               'fsha': '1' * 64, 'ssha': '2' * 64}
+               'fsha': '1' * 64, 'ssha': '2' * 64, 'GITHUB_RUN_ID': '941', 'GITHUB_RUN_ATTEMPT': '3'}
         script = 'fsha=' + '1' * 64 + '\nssha=' + '2' * 64 + '\n' + script
         r = subprocess.run(['bash', '-c', script], capture_output=True, text=True, env=env)
         rec = open(go).read() if os.path.isfile(go) else ''
@@ -207,6 +207,13 @@ class RecordBlock(unittest.TestCase):
         self.assertEqual(o['last_sha256'], hashlib.sha256(b'ACCEPTED (check) fine\n').hexdigest())
         self.assertEqual(o['manifest_sha256'], hashlib.sha256(b'MANIFEST {"lemma":"L-x-1"}\n').hexdigest())
         self.assertEqual(o['children'], 0); self.assertEqual(o['verdict'], 'ACCEPTED')
+    def test_rd2_records_the_origin_of_the_accepted_check(self):
+        r, out = self.run_tail('rd-2')
+        self.assertEqual(r.returncode, 0)
+        origin, record = out.splitlines()
+        self.assertEqual(origin, 'read_origin=941.3')
+        self.assertTrue(record.startswith('record='))
+        self.assertEqual(json.loads(record[len('record='):])['verdict'], 'ACCEPTED')
     def test_a_failed_write_or_jq_keeps_the_exit_and_leaves_no_record(self):
         r, _ = self.run_tail('on', out=tempfile.mkdtemp()); self.assertEqual((r.returncode, r.stdout), (0, ''))   # the output path is a folder
         r, _ = self.run_tail('on', out='/nonexistent/dir/out'); self.assertEqual((r.returncode, r.stdout), (0, ''))
@@ -222,7 +229,7 @@ class Sandbox(unittest.TestCase):
     def test_workflow_wiring(self):
         w = open(os.path.join(BASE, '.github/workflows/authoritative.yml')).read()
         read = w[w.index('\n  read:\n'):]
-        for must in ('needs: check', "if: success() && inputs.read == 'on'", 'CHECK_RECORD: ${{ needs.check.outputs.record }}', 'bash "$W/base/tools/read-parse.sh" "$W/base/tools" "$W/rd/proof.lean" "$judge" "$W/rd"',
+        for must in ('needs: check', "if: success() && (inputs.read == 'on' || inputs.read == 'rd-2')", 'CHECK_RECORD: ${{ needs.check.outputs.record }}', 'bash "$W/base/tools/read-parse.sh" "$W/base/tools" "$W/rd/proof.lean" "$judge" "$W/rd"',
                      '"$W/rd/status"'):
             self.assertIn(must, read)
         self.assertNotIn('uses:', read); self.assertNotIn('upload-artifact', w)

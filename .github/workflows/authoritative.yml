@@ -38,7 +38,7 @@ on:
         required: false
         type: string
       read:
-        description: 'Leave empty. "on" also runs the read job (the runner reader''s receipt). Off unless the intake''s runner_reader switch or a rehearsal asks for it.'
+        description: 'Leave empty to skip. "on" uses the existing reader. "rd-2" requests the reviewed structural reader.'
         required: false
         type: string
       open_claims:
@@ -70,6 +70,7 @@ jobs:
     # Actions to this job of the same attempt; the intake never reads this job's log for it).
     outputs:
       record: ${{ steps.verdict.outputs.record }}
+      read_origin: ${{ steps.verdict.outputs.read_origin }}
     env:
       # Inputs are free text typed by whoever starts the run. They reach the scripts only as
       # environment variables, and the next step refuses anything but digits and a plain id.
@@ -762,7 +763,7 @@ jobs:
           # subshell with errexit off, its output redirection inside it, and "|| true" after it, so no failure in it can
           # change the step's exit; a missing or empty record means no receipt (tools/read-receipt.sh refuses it).
           if [ "$verdict" = ACCEPTED ]; then
-            if [ "${READ:-}" = on ]; then
+            if [ "${READ:-}" = on ] || [ "${READ:-}" = rd-2 ]; then
               ( set +e
                 # Only validated or before-the-outside-step values, and digests of exactly the lines this step prints for
                 # the hub (each without its "  | ", with one newline): the MANIFEST line(s), the CHILD lines and their
@@ -776,7 +777,12 @@ jobs:
                     --arg m "$msha" --argjson n "${children:-0}" --arg c "$csha" --arg l "$lsha" \
                     '{pr: $pr, gap: $gap, kind: $kind, file: $file, head: $head, blob: $blob, file_sha256: $f, statement_sha256: $s,
                       manifest_sha256: $m, children: $n, children_sha256: $c, last_sha256: $l, verdict: "ACCEPTED"}')
-                  [ -n "$rec" ] && printf 'record=%s\n' "$rec" >> "$GITHUB_OUTPUT"
+                  if [ -n "$rec" ]; then
+                    if [ "${READ:-}" = rd-2 ]; then
+                      printf 'read_origin=%s.%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+                    fi
+                    printf 'record=%s\n' "$rec" >> "$GITHUB_OUTPUT"
+                  fi
                 fi
               ) || true
             fi
@@ -800,7 +806,7 @@ jobs:
   read:
     needs: check
     # Only when asked (input read = on): until the rehearsal and the red team clear it, no contributor file is read here.
-    if: success() && inputs.read == 'on'
+    if: success() && (inputs.read == 'on' || inputs.read == 'rd-2')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -810,6 +816,8 @@ jobs:
       PR: ${{ inputs.pr }}
       GAP: ${{ inputs.gap }}
       CHECK_RECORD: ${{ needs.check.outputs.record }}
+      CHECK_ORIGIN: ${{ needs.check.outputs.read_origin }}
+      READ: ${{ inputs.read }}
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       API: https://api.github.com
       W: /opt/pnp-read
@@ -863,7 +871,14 @@ jobs:
           # The parse's status is taken by an explicit conditional inside read-parse.sh (this shell runs with errexit),
           # and anything but 0 discards the output: tools/read-receipt.sh then issues the fixed HOLD with ERROR.
           judge=$(git -C "$W/base" rev-parse HEAD:tools/check-lean.mjs)
-          bash "$W/base/tools/read-parse.sh" "$W/base/tools" "$W/rd/proof.lean" "$judge" "$W/rd"
+          if [ "${READ:-}" = rd-2 ]; then
+            stem=$(cat "$W/in/pr.file")
+            stem=${stem##*/}
+            stem=${stem%.lean}
+            bash "$W/base/tools/read-parse.sh" "$W/base/tools" "$W/rd/proof.lean" "$judge" "$W/rd" --rd-2 "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$stem"
+          else
+            bash "$W/base/tools/read-parse.sh" "$W/base/tools" "$W/rd/proof.lean" "$judge" "$W/rd"
+          fi
 
       - name: Check the decision and print the receipt
         run: |

@@ -2,7 +2,8 @@
 """THE RUNNER READER'S DECISION (27 Nov; the red team decisions ISOLATED-READER-redteam1-1354 and -redteam2-1355).
 
     python3 -I tools/read-decision.py <file> <judge blob>    one JSON decision line for the file
-    python3 -I tools/read-decision.py --vocab                the closed vocabulary, for the publishing step
+    python3 -I tools/read-decision.py <file> <judge blob> --rd-2 <run> <attempt> <guarded filename stem>
+    python3 -I tools/read-decision.py --vocab [--rd-2]       the selected publisher vocabulary
 
 Runs ONLY in the authoritative workflow's `read` job: a job that never runs contributor code, inside a network
 namespace, as nobody, with no credential and under limits. It reads the one file as bytes (never builds, imports or
@@ -11,7 +12,11 @@ runs it) through tools/outside-read.py, then applies the union rule to EVERY fla
     {"classifier": VERSION, "authorized": [...], "decision": "PLAIN"|"UNION"|"HOLD", "classes": [...],
      "shapes": [[line, code, first, prev], ...], "nshapes": n}
 
-Every field is a number or a word of the closed lists below, so no byte of the file can reach the output. Any error
+The opt-in rd-2 line adds the rd-1 baseline, an uncapped count of candidate shapes, and a binding to run,
+attempt, SHA-256 of the original bytes and SHA-256 of the guarded theorem name. Only a complete frozen
+parse of those bytes can authorize structural-continuation. No contributor strings reach the output.
+
+Every rd-1 field is a number or a word of the closed lists below, so no byte of the file can reach the output. Any error
 prints the fixed HOLD line with the shape code ERROR and nothing else (no message, no traceback).
 
 THE UNION RULE is the script the red team read (auto-record-union.lookup.py, sha256 8b2cc024834614c5...), with these
@@ -27,7 +32,7 @@ differences, each stricter or a move of a term to this runner:
      blob, passed in as <judge blob> by the workflow from its own checkout;
   5. a held file names every failing line by shape codes (the old script stopped at the first).
 """
-import contextlib, importlib.util, io, json, os, re, sys
+import contextlib, hashlib, importlib.util, io, json, os, re, sys
 
 VERSION = "rd-1"
 AUTHORIZED = ("comment-word", "continuation", "instance", "lookalike")
@@ -54,8 +59,8 @@ TOKENS = ("empty", "comment", "attr", "bar", "dot", "hash", "open", "close", "nu
          + tuple("kw:" + w for w in KEYWORDS) + tuple(f"cont:{i}" for i in range(18))
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-def load_reader():
-    spec = importlib.util.spec_from_file_location("outside_read", os.path.join(HERE, "outside-read.py"))
+def load_reader(filename="outside-read.py"):
+    spec = importlib.util.spec_from_file_location(filename.removesuffix(".py"), os.path.join(HERE, filename))
     rd = importlib.util.module_from_spec(spec); spec.loader.exec_module(rd); return rd
 
 # ---- the union rule's pieces, as read (auto-record-union.lookup.py), minus the file and library lookups ----
@@ -154,16 +159,15 @@ def shape(n, codes, lines, starts, cm):
         j -= 1
     return [n, '+'.join(sorted(codes)), first, prev]
 
-def decide(path, judge):
+def assess(raw):
     rd = load_reader()
-    buf = io.StringIO(); argv = sys.argv; sys.argv = ['outside-read.py', '--all']
-    try:
-        with contextlib.redirect_stdout(buf): code = rd.main(path)
-    finally: sys.argv = argv
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = rd.read_bytes(raw, True)
     out = buf.getvalue()
-    if code == 0 and out.startswith('PLAIN'): return 'PLAIN', [], []
-    if code != 1: return 'HOLD', [], [[0, 'UNREAD', 'empty', 'empty']]
-    if out.startswith('FLAG: not UTF-8'): return 'HOLD', [], [[0, 'UTF8', 'empty', 'empty']]
+    if code == 0 and out.startswith('PLAIN'): return set(), []
+    if code != 1: return set(), [[0, 'UNREAD', 'empty', 'empty']]
+    if out.startswith('FLAG: not UTF-8'): return set(), [[0, 'UTF8', 'empty', 'empty']]
     labels, filewide = {}, []
     for ln in out.split('\n')[1:]:
         if not ln.startswith('  '): continue
@@ -172,7 +176,7 @@ def decide(path, judge):
             labels.setdefault(int(mm.group(1)), set()).add(next((c for L, c in LINE_CODES if mm.group(2).startswith(L)), 'OTHER'))
         else:
             filewide.append(next((c for L, c in FILE_CODES if ln[2:].startswith(L)), 'FILE'))
-    text = open(path, 'rb').read().decode('utf-8'); lines = text.split('\n')
+    text = raw.decode('utf-8'); lines = text.split('\n')
     starts = [0]
     for l in lines[:-1]: starts.append(starts[-1] + len(l) + 1)
     cm = comment_mask(text); got = set(); held = []
@@ -193,24 +197,90 @@ def decide(path, judge):
         held.append((n, labs))
     shapes = [[0, c, 'empty', 'empty'] for c in sorted(set(filewide))] + [shape(n, labs, lines, starts, cm) for n, labs in held]
     if not labels and not filewide: shapes = [[0, 'OTHER', 'empty', 'empty']]
-    if shapes: return 'HOLD', [], shapes
-    if 'instance' in got and judge != TESTED_BLOB: return 'HOLD', [], [[0, 'TERM1', 'empty', 'empty']]
-    if not got <= set(AUTHORIZED): return 'HOLD', [], [[0, 'OTHER', 'empty', 'empty']]
-    return 'UNION', sorted(got), []
+    return got, shapes
 
-def line_of(decision, classes, shapes):
-    return json.dumps({"classifier": VERSION, "authorized": list(AUTHORIZED), "decision": decision, "classes": classes,
-                       "shapes": shapes[:MAX_SHAPES], "nshapes": min(len(shapes), MAX_COUNT)}, separators=(',', ':'), ensure_ascii=True)
+
+def result(got, shapes, judge):
+    if shapes:
+        return 'HOLD', [], shapes
+    if 'instance' in got and judge != TESTED_BLOB:
+        return 'HOLD', [], [[0, 'TERM1', 'empty', 'empty']]
+    if not got <= set(AUTHORIZED):
+        return 'HOLD', [], [[0, 'OTHER', 'empty', 'empty']]
+    return ('UNION' if got else 'PLAIN'), sorted(got), []
+
+
+def decide(path, judge):
+    try:
+        with open(path, 'rb') as source:
+            got, shapes = assess(source.read())
+    except OSError:
+        return 'HOLD', [], [[0, 'UNREAD', 'empty', 'empty']]
+    return result(got, shapes, judge)
+
+
+def state(decision, classes, shapes):
+    rows = [[min(max(n, 0), MAX_COUNT), k, f, p] for n, k, f, p in shapes[:MAX_SHAPES]]
+    return dict(decision=decision, classes=classes, shapes=rows, nshapes=min(len(shapes), MAX_COUNT))
+
+
+STRUCTURAL = 'structural-continuation'
+VERSIONS = {VERSION: AUTHORIZED, 'rd-2': AUTHORIZED + (STRUCTURAL,)}
+ERROR = state('HOLD', [], [[0, 'ERROR', 'empty', 'empty']])
+
+
+def decision(args, version):
+    path, judge = args[:2]
+    if not re.fullmatch('[0-9a-f]{40}', judge):
+        raise ValueError
+    if version == 'rd-2':
+        flag, run, attempt, stem = args[2:]
+        if (flag != '--rd-2' or not re.fullmatch('[1-9][0-9]{0,15}', run)
+                or not re.fullmatch('[1-9][0-9]{0,3}', attempt)
+                or not re.fullmatch('[A-Za-z0-9_]{1,200}', stem)):
+            raise ValueError
+        name = ('PEqualNP.Outside.' + stem).encode('ascii')
+    else:
+        if len(args) != 2:
+            raise ValueError
+        return state(*decide(path, judge))
+    try:
+        with open(path, 'rb') as source:
+            raw = source.read()
+    except OSError:
+        return state('HOLD', [], [[0, 'UNREAD', 'empty', 'empty']])
+    got, shapes = assess(raw)
+    baseline = state(*result(got, shapes, judge))
+    trial = baseline.copy()
+    # Work on every original finding, before shape truncation. Recheck the
+    # union conditions that rd-1 would reach only after the last hold clears.
+    other, classes, _ = result(got, [], judge)
+    candidates = {n for n, code, first, prev in shapes
+                  if n > 0 and (code, first, prev) == ('COL0', 'ident', 'sym')}
+    if (candidates and other != 'HOLD' and len(candidates) == len(shapes)
+            and load_reader('read-col0.py').covers(raw, name, candidates)):
+        trial = state('UNION', sorted([*classes, STRUCTURAL]), [])
+    # The comparison digest is over the independent rd-1 outcome. Sharing it
+    # on equality leaves room for all 32 rows in the bounded receipt.
+    if trial == baseline:
+        canonical = json.dumps(baseline, sort_keys=True, separators=(',', ':')).encode()
+        trial['baseline'] = hashlib.sha256(canonical).hexdigest()
+    else:
+        trial['baseline'] = baseline
+    trial['operand_shapes'] = len(candidates)
+    trial['binding'] = [run, attempt, hashlib.sha256(raw).hexdigest(), hashlib.sha256(name).hexdigest()]
+    return trial
+
 
 if __name__ == '__main__':
-    if sys.argv[1:] == ['--vocab']:
-        print(json.dumps({"classifier": VERSION, "authorized": list(AUTHORIZED), "codes": list(CODES), "tokens": list(TOKENS),
-                          "max_shapes": MAX_SHAPES, "max_count": MAX_COUNT}, separators=(',', ':'))); sys.exit(0)
-    try:
-        if len(sys.argv) != 3 or not re.fullmatch(r'[0-9a-f]{40}', sys.argv[2]): raise ValueError
-        d, c, s = decide(sys.argv[1], sys.argv[2])
-        s = [[min(max(int(n), 0), MAX_COUNT), k, f, p] for n, k, f, p in s]
-        print(line_of(d, c, s))
-    except BaseException:
-        print(line_of('HOLD', [], [[0, 'ERROR', 'empty', 'empty']]))
-    sys.exit(0)
+    args = sys.argv[1:]
+    version = 'rd-2' if args[2:3] == ['--rd-2'] or args == ['--vocab', '--rd-2'] else VERSION
+    vocab = dict(classifier=version, authorized=list(VERSIONS[version]))
+    if args in (['--vocab'], ['--vocab', '--rd-2']):
+        record = dict(codes=CODES, tokens=TOKENS, max_shapes=MAX_SHAPES, max_count=MAX_COUNT)
+    else:
+        try:
+            record = decision(args, version)
+        except BaseException:
+            record = ERROR
+    print(json.dumps({**vocab, **record}, separators=(',', ':'), ensure_ascii=True))

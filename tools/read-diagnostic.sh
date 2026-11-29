@@ -57,6 +57,24 @@ ok "$(is 'jq -e ".decision == \"HOLD\" and (.shapes | index([[7, \"COL0\", \"ide
 ok "$(is 'jq -e ".decision == \"HOLD\" and ([.shapes[][1]] | index(\"CTRL\") != null)" $WD/rc-ctrl.json')" "A4 a control character holds the whole file"
 ok "$(is 'jq -e ".producer | length == 7" $WD/rc-plain.json')" "A5 the receipt names the seven producer objects"
 
+# Exercise the opt-in selection through the real Linux jail and publisher.
+cat > "$WD/operand.lean" <<'LEAN'
+theorem PEqualNP.Outside.L_diag_1 (nₐ : Nat) : 1 - nₐ = 1 - nₐ :=
+  Eq.refl ((1 - 0) -
+nₐ
+  )
+LEAN
+origin="${GITHUB_RUN_ID:-1}.${GITHUB_RUN_ATTEMPT:-1}"
+for x in operand mixed; do
+  if [ "$x" = mixed ]; then { echo '-- please visit'; cat "$WD/operand.lean"; } > "$WD/mixed.lean"; fi
+  bash "$T/read-parse.sh" "$T" "$WD/$x.lean" "$judge" "$WD/out-$x" --rd-2 "${GITHUB_RUN_ID:-1}" "${GITHUB_RUN_ATTEMPT:-1}" L_diag_1
+  READ=rd-2 CHECK_ORIGIN="$origin" receipt "$x" "$WD/out-$x" > "$WD/rc-$x.json"
+done
+if jq -se 'length == 1 and (.[0] | .classifier == "rd-2" and .classes == ["structural-continuation"] and .baseline.decision == "HOLD")' "$WD/rc-operand.json" >/dev/null; then a6=yes; else a6=no; fi
+if jq -se 'length == 1 and (.[0] | .decision == "HOLD" and [.shapes[][1]] == ["ADDR","COL0"])' "$WD/rc-mixed.json" >/dev/null; then a7=yes; else a7=no; fi
+ok "$a6" "A6 the complete term clears through the rd-2 sandbox"
+ok "$a7" "A7 an independent hold survives the same sandbox"
+
 # B. the isolation, from inside (a probe in place of the classifier, in the same sandbox)
 probe() {   # probe <name> <python body>: a jail whose classifier is the probe, through read-parse.sh
   mkdir -p "$WD/p-$1"; printf '%s\n' "$2" > "$WD/p-$1/read-decision.py"; cp "$T/outside-read.py" "$WD/p-$1/"; cp "$T/read-sandbox.sh" "$WD/p-$1/"
