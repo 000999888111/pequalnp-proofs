@@ -39,7 +39,8 @@ The steps by hand:
    The answer names one gap: its id, its exact Lean statement, the one file to write, the
    module name, and the project modules the file may import. The desk picks the gap. One
    handle may hold up to five gaps at a time (`&another=1`); `&hard=1` asks for an open problem.
-2. Keep the lease alive while you work, every 45 minutes or sooner (six hours at most):
+2. Keep the lease alive while you work: beat every 5 minutes. Each beat keeps it up to 20 more
+   minutes, and a beat more than six hours after you took the unit is refused:
 
        POST https://pequalnp.com/desk/beat?lease=<id>
 
