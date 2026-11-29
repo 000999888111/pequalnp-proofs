@@ -249,8 +249,8 @@ test('reduce: an R_ file of ANOTHER step is refused', () => {
   assert.throws(() => checkGapKind(krow(undefined, { reductions: true }), pick632, 'lean/PEqualNP/Outside/R_meta_6321_1.lean', 'reduce'), /is not a reduction file of gap L-meta-632/);
 });
 test('reduce: an unknown run kind is refused', () => {
-  assert.throws(() => checkGapKind(krow(undefined, { reductions: true }), pick632, KF, 'prove'), /must be check, refute or reduce/);
-  assert.throws(() => checkGapKind(krow(undefined, { reductions: true }), pick632, KF, ''), /must be check, refute or reduce/);
+  assert.throws(() => checkGapKind(krow(undefined, { reductions: true }), pick632, KF, 'prove'), /must be check, refute, reduce or surplus/);
+  assert.throws(() => checkGapKind(krow(undefined, { reductions: true }), pick632, KF, ''), /must be check, refute, reduce or surplus/);
 });
 test('reduce: the pull request may add an R_ file (the kind is decided at the gap step)', () => {
   const sha = 'a'.repeat(40), blob = 'b'.repeat(40);
@@ -714,3 +714,42 @@ import { createHash } from 'node:crypto';
     assert.ok(JSON.stringify(worst).length <= 40000, `100 worst case claims are ${JSON.stringify(worst).length} characters`);
   });
 }
+
+// SURPLUS: a second right file on a unit is judged against the unit's own statement (never landed).
+const SF = 'lean/PEqualNP/Outside/L_meta_801.lean';
+const pick801 = (x) => x.id === 'L-meta-801';
+const sdone = (more = {}) => ({ gaps: [], checked: [{ id: 'L-meta-801', file: SF, module: 'PEqualNP.Outside.L_meta_801', statement: 'True', imports: ['PEqualNP.Defs'], ...more }], withdrawn: {} });
+test('surplus: on an open check row it passes, as an ordinary check would', () => {
+  assert.deepEqual(checkGapKind(krow(undefined), pick632, KF, 'surplus'), { id: 'L-meta-632', statement: 'True', imports: [], kind: 'surplus' });
+  assert.equal(checkGapKind(krow('check'), pick632, KF, 'surplus').kind, 'surplus');
+});
+test('surplus: on an open refute row it refuses', () => { assert.throws(() => checkGapKind(krow('refute'), pick632, KF, 'surplus'), /posted as a refute step; a run of kind surplus/); });
+test('surplus: on an open value row it refuses', () => { assert.throws(() => checkGapValue(vrow(), pick700, 'lean/PEqualNP/Outside/L_meta_700.lean', 'surplus'), /judged only by a run of kind check/); });
+test('surplus: a file other than the open row\'s file refuses', () => { assert.throws(() => checkGapKind(krow(undefined), pick632, 'lean/PEqualNP/Outside/L_meta_633.lean', 'surplus'), /not the file of this pull request/); });
+test('surplus: on a checked entry with a statement it passes and returns that statement', () => {
+  assert.deepEqual(checkGapKind(sdone(), pick801, SF, 'surplus'), { id: 'L-meta-801', statement: 'True', imports: ['PEqualNP.Defs'], kind: 'surplus' });
+  assert.deepEqual(checkGapKind(sdone({ imports: undefined, module: undefined }), pick801, SF, 'surplus').imports, []);
+});
+test('surplus: on a checked entry without a statement it refuses with the desk-gives-none sentence', () => {
+  assert.throws(() => checkGapKind(sdone({ statement: undefined }), pick801, SF, 'surplus'), /the desk gives no statement for the checked step L-meta-801 yet, so no second file of it is judged/);
+  assert.throws(() => checkGapKind(sdone({ statement: '  ' }), pick801, SF, 'surplus'), /gives no statement/);
+  assert.throws(() => checkGapKind(sdone({ statement: 'a\0b' }), pick801, SF, 'surplus'), /gives no statement/);
+});
+test('surplus: a checked entry of another file, another module or a bad import refuses', () => {
+  assert.throws(() => checkGapKind(sdone({ file: 'lean/PEqualNP/Outside/L_meta_802.lean' }), pick801, SF, 'surplus'), /not the file of this pull request/);
+  assert.throws(() => checkGapKind(sdone({ module: 'PEqualNP.Outside.L_meta_802' }), pick801, SF, 'surplus'), /module that is not its file/);
+  assert.throws(() => checkGapKind(sdone({ imports: ['Mathlib.Evil;'] }), pick801, SF, 'surplus'), /malformed import/);
+});
+test('surplus: an R_ file refuses', () => {
+  assert.throws(() => checkGapKind(krow(undefined, { reductions: true }), pick632, 'lean/PEqualNP/Outside/R_meta_632_1.lean', 'surplus'), /judges only a proof file/);
+  assert.throws(() => checkGapKind(sdone(), pick801, 'lean/PEqualNP/Outside/R_meta_801_1.lean', 'surplus'), /judges only a proof file/);
+});
+test('surplus: a V_ file refuses', () => { assert.throws(() => checkFileKindV(VF(6), 'surplus'), /judges only a proof file/); });
+test('surplus: a gap neither open nor checked keeps the existing refusal; withdrawn too', () => {
+  assert.throws(() => checkGapKind({ gaps: [], checked: [], withdrawn: { 'L-meta-801': 'r' } }, pick801, SF, 'surplus'), /was WITHDRAWN/);
+  assert.throws(() => checkGapKind({ gaps: [], checked: [], withdrawn: {} }, pick801, SF, 'surplus'), /is not on the desk/);
+});
+test('surplus: the ordinary check of a checked step still gives the already CHECKED sentence', () => {
+  assert.throws(() => checkGapKind(sdone(), pick801, SF, 'check'), /L-meta-801 is already CHECKED/);
+  assert.throws(() => checkGapKind(sdone(), pick801, SF), /L-meta-801 is already CHECKED/);
+});

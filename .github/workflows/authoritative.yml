@@ -26,7 +26,7 @@ on:
         required: true
         type: string
       kind:
-        description: Leave empty to judge a proof; refute to judge a refutation (only of a step the desk posts as one); reduce to judge a reduction R_<gap>_<n> (only of a step the desk opens to reductions)
+        description: Leave empty to judge a proof; refute to judge a refutation (only of a step the desk posts as one); reduce to judge a reduction R_<gap>_<n> (only of a step the desk opens to reductions); surplus to judge a second right file L_<gap>.lean of a unit, open or already checked (never landed)
         required: false
         type: string
       pool:
@@ -107,7 +107,7 @@ jobs:
           printf '%s' "$GAP" | grep -Eqx 'L-[a-z0-9]+(-[a-z0-9]+)*' || { echo "REFUSED: gap must look like L-gct-101"; exit 1; }
           case "$CORES" in ''|all) ;; *) echo "REFUSED: cores must be empty or all"; exit 1 ;; esac
           echo "cores mode: ${CORES:-pinned (two cores)}"
-          case "$KIND" in ''|check|refute|reduce) ;; *) echo "REFUSED: kind must be empty, check, refute or reduce"; exit 1 ;; esac
+          case "$KIND" in ''|check|refute|reduce|surplus) ;; *) echo "REFUSED: kind must be empty, check, refute, reduce or surplus"; exit 1 ;; esac
           [ "${#GAP}" -le 64 ] || { echo "REFUSED: gap id too long"; exit 1; }
           # Only the default branch holds the checker and this file as they were reviewed.
           [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ] || { echo "REFUSED: start this run from $DEFAULT_BRANCH"; exit 1; }
@@ -168,7 +168,9 @@ jobs:
             guard number "$(cat "$W/in/pr.file")" "$W/base" "$W/api/open.json" "$PR"
             ;;
           esac
-          [ ! -e "$W/base/$(cat "$W/in/pr.file")" ] || { echo "REFUSED: the file already exists in the base"; exit 1; }
+          # A surplus run judges a second file of a unit whose first file may already be on the base: the judged bytes replace
+          # it in this run's copy only (installed below), and the guard holds the run to kind surplus from the desk's own row.
+          [ "$KIND" = surplus ] || [ ! -e "$W/base/$(cat "$W/in/pr.file")" ] || { echo "REFUSED: the file already exists in the base"; exit 1; }
 
       - name: Download that one file as data
         env:
@@ -195,7 +197,8 @@ jobs:
           curl -sSf --proto '=https' --max-redirs 0 --max-filesize 1000000 --retry 3 --retry-all-errors -o "$W/in/gaps.json" "$ROW_URL$GAP"
           # The run's kind goes to the guard, which refuses it unless the desk's row agrees: check or
           # refute as the desk posts the step; reduce only for an R_<gap>_<n> file of a step posted to be
-          # proved whose row carries reductions: true (DARK: absent, every reduction run is refused).
+          # proved whose row carries reductions: true (DARK: absent, every reduction run is refused); surplus for a second
+          # L_<gap>.lean of a unit (gap.kind is then surplus, and in/checker.kind, written by the guard, is check).
           # THE GUARD MUST SHOW ITS WORK (2026-11-26): a call passes only on exit 0 AND its fixed last line
           # "GUARD OK: <mode>"; anything else, silence included, stops the run.
           guard() { local out; out=$(node "$W/base/.github/scripts/outside-guard.mjs" "$@") || { printf '%s\n' "$out"; exit 1; }
@@ -416,7 +419,7 @@ jobs:
           mkdir -m 700 -p "$RUNNER_TEMP/builds"
           # The same command the project's own records are made with:
           #   node tools/check-lean.mjs <lean file> <statement file> <check|refute|reduce>
-          # (the kind is in/gap.kind, written by the guard from the desk's row and the run's input).
+          # (the kind is in/checker.kind, derived once by the guard from gap.kind: a surplus run is checked as check; in/gap.kind is written by the guard from the desk's row and the run's input).
           # The environment is emptied, so no credential of this run is in it. The checker and
           # the verifier run as this run's account. Every build goes through lake-locked.sh and
           # runs as `outsider` (see that file). The compile is another account than the checker,
@@ -527,7 +530,7 @@ jobs:
               PEQUALNP_REAL_LAKE="$W/base/.github/scripts/lake-locked.sh" PEQUALNP_HOME="$W/queue" \
               PNP_TC_BIN="$TC_BIN" PNP_GITCONFIG="$W/in/gitconfig" PNP_BUILD_LOGS="$RUNNER_TEMP/builds" PNP_RW_DIRS="$PNP_RW_DIRS" \
               PNP_LEAN_THREADS="$nthr" \
-            timeout -k 30 "$((limit + 60))" "$node_bin/node" "$W/base/tools/check-lean.mjs" "$W/base/$file" "$W/in/statement.txt" "$(cat "$W/in/gap.kind")" \
+            timeout -k 30 "$((limit + 60))" "$node_bin/node" "$W/base/tools/check-lean.mjs" "$W/base/$file" "$W/in/statement.txt" "$(cat "$W/in/checker.kind")" \
             > "$RUNNER_TEMP/checker.out" 2> "$RUNNER_TEMP/checker.err"
           code=$?
           touch "$DONE"
@@ -752,9 +755,9 @@ jobs:
           fi
           verdict=FAULT
           case "$CODE" in
-            # The accepted line must name the kind this run was for (check; refute for a refutation step;
-            # reduce for a reduction of a step open to reductions).
-            0) case "$last" in "ACCEPTED ($(cat "$W/in/gap.kind"))"*) [ "$manifests" = 1 ] && [ "$same" = yes ] && [ "$kids_ok" = yes ] && verdict=ACCEPTED ;; esac ;;
+            # The accepted line must name the kind the checker was run with (in/checker.kind: check, also for a surplus
+            # run; refute for a refutation step; reduce for a reduction of a step open to reductions).
+            0) case "$last" in "ACCEPTED ($(cat "$W/in/checker.kind"))"*) [ "$manifests" = 1 ] && [ "$same" = yes ] && [ "$kids_ok" = yes ] && verdict=ACCEPTED ;; esac ;;
             1) case "$last" in REJECTED*) verdict=REJECTED ;; esac ;;
           esac
           echo "VERDICT: $verdict (checker exit $CODE)" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -19,6 +19,8 @@
 // T1 -> ... -> Tk -> S; it is judged only when the run asks for kind reduce AND the desk's row of S
 // carries `reductions: true`. An R_ file is refused for every other kind, an L_ file for reduce.
 // Without a kind argument (the advisory run) an R_ file is refused.
+// A SURPLUS run (kind surplus) judges a second right file of a unit against the unit's own statement; it takes an L_ file only
+// and is never landed. The unit may still be open (judged as a check) or already CHECKED (the checked entry's own statement).
 //
 // A VALUE STEP is a desk row of kind `value`: it carries no statement, but a `template` (the fleet's
 // own text) holding the token @@VALUE@@ `value_holes` times, and a bound `value_max`. A claim that the
@@ -50,13 +52,14 @@ export const V_FILE_RE = /^lean\/PEqualNP\/Outside\/V_[a-z0-9_]+__k(0|[1-9][0-9]
 export const VALUE_TOKEN = '@@VALUE@@';
 export const MAX_HOLES = 16;
 const outsideFile = (f) => FILE_RE.test(f) || V_FILE_RE.test(f);
-export const KINDS = ['check', 'refute', 'reduce'];
+export const KINDS = ['check', 'refute', 'reduce', 'surplus'];
 const FILE_SAY = 'the one file must be lean/PEqualNP/Outside/L_<gap>.lean (or R_<gap>_<n>.lean, n from 1 to 999, for a reduction; or V_<gap>__k<k>.lean for a value step)';
 const ONE_FILE_SAY = "one file per pull request, so send each step as its own pull request";
 // The file name must fit the run's kind: an R_ file only for reduce, an L_ file never for reduce.
 export function checkFileKind(file, kind) {
   if (typeof file !== 'string' || !outsideFile(file)) refuse(FILE_SAY);
-  if (kind !== undefined && !KINDS.includes(kind)) refuse(`the kind must be check, refute or reduce, not ${kind}`);
+  if (kind !== undefined && !KINDS.includes(kind)) refuse(`the kind must be check, refute, reduce or surplus, not ${kind}`);
+  if (kind === 'surplus' && !L_FILE_RE.test(file)) refuse(`a run of kind surplus judges only a proof file lean/PEqualNP/Outside/L_<gap>.lean, not ${file}`);
   if (V_FILE_RE.test(file) && kind !== undefined && kind !== 'check') refuse(`${file} is a value file (V_<gap>__k<k>); it is judged only by a run of kind check`);
   if (R_FILE_RE.test(file) && kind !== 'reduce') refuse(`${file} is a reduction file (R_<gap>_<n>); it is judged only by a run of kind reduce`);
   if (L_FILE_RE.test(file) && kind === 'reduce') refuse(`a run of kind reduce judges only a reduction file lean/PEqualNP/Outside/R_<gap>_<n>.lean, not ${file}`);
@@ -219,6 +222,22 @@ export function checkClaims(v, file) {
 export function checkGap(gaps, pick, file, want) {
   const all = Array.isArray(gaps?.gaps) ? gaps.gaps : refuse('the gap list has no gaps');
   const found = all.filter(pick);
+  // SURPLUS (a second right file on a unit): judged against the unit's own statement, never landed. A step still open is
+  // judged as an ordinary check would be; a step already CHECKED is judged against the statement its checked entry carries,
+  // and only for that entry's own file. This lookup comes before the CHECKED and WITHDRAWN refusals, for surplus only.
+  if (want === 'surplus' && found.length === 0) {
+    const done = Array.isArray(gaps?.checked) ? gaps.checked.find((c) => c && pick(c)) : undefined;
+    if (done) {
+      checkFileKind(file, want);
+      if (typeof done.id !== 'string' || !GAP_RE.test(done.id)) refuse('the checked entry has a malformed id');
+      if (done.file !== file) refuse(`the file of the checked step ${done.id} is not the file of this pull request`);
+      if (done.module !== undefined && done.module !== moduleOf(file)) refuse(`the checked step ${done.id} names a module that is not its file`);
+      if (typeof done.statement !== 'string' || !done.statement.trim() || done.statement.includes('\0')) refuse(`the desk gives no statement for the checked step ${done.id} yet, so no second file of it is judged`);
+      const imports = done.imports ?? [];
+      if (!Array.isArray(imports) || !imports.every((m) => typeof m === 'string' && MODULE_RE.test(m))) refuse(`the checked step ${done.id} lists a malformed import`);
+      return { id: done.id, statement: done.statement, imports, kind: 'surplus' };
+    }
+  }
   if (found.length !== 1) {
     // Say WHY the step is not open, from the desk file itself, so an agent working from a saved list
     // learns to ask the desk again (hub-oncall and the red team, 2026-11-24: one handle had 20 of 24
@@ -251,6 +270,10 @@ export function checkGap(gaps, pick, file, want) {
   // A step the desk posts as a REFUTATION is judged with the checker's refute kind: the file's
   // theorem must be the negation of the recorded statement. Any other value is refused.
   const kind = g.kind === undefined || g.kind === 'check' ? 'check' : g.kind === 'refute' ? 'refute' : refuse(`gap ${g.id} has an unknown kind`);
+  if (want === 'surplus') {
+    if (kind !== 'check') refuse(`gap ${g.id} is posted as a ${kind} step; a run of kind surplus judges only a second proof of a step posted to be proved`);
+    return { id: g.id, statement: g.statement, imports, kind: 'surplus' };
+  }
   if (want !== undefined && !reduce && want !== kind) refuse(`the run's kind is ${want}, and the desk posts gap ${g.id} as kind ${kind}`);
   if (!reduce) return { id: g.id, statement: g.statement, imports, kind };
   // A REDUCTION (dark until the desk opens a step to it): the theorem is T1 -> ... -> Tk -> S, so
@@ -657,6 +680,8 @@ const main = () => {
     put(out, 'imports.json', JSON.stringify(g.imports));
     put(out, 'imports.txt', g.imports.map((m) => `${m}\n`).join(''));
     put(out, 'gap.kind', `${g.kind}\n`);
+    // The kind the checker is called with (it knows check, refute and reduce only): a surplus run is checked as a check.
+    put(out, 'checker.kind', `${g.kind === 'surplus' ? 'check' : g.kind}\n`);
   } else if (cmd === 'number' && a.length === 4) {
     // node outside-guard.mjs number <file path> <base dir> <open.json> <pr number>
     const [file, baseDir, openPath, prs] = a;
