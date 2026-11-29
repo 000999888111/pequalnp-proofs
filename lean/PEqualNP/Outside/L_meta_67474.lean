@@ -1,0 +1,34 @@
+import Mathlib
+import PEqualNP.Defs
+
+theorem PEqualNP.Outside.L_meta_67474 : (∃ C : PEqualNP.CircuitLowerBounds.Circuit,
+  PEqualNP.MetaComplexity.Monotone2 C ∧
+  PEqualNP.MetaComplexity.NestedCover.ReadsBack 12 C ∧
+  C.size ≤ 21 ∧
+  PEqualNP.Represents.Represents (fun (i : Fin 6) (j : Fin 6) => Nat.testBit 15003831337 (6 * i.val + j.val)) C) := by
+  refine ⟨⟨[
+    ⟨PEqualNP.CircuitLowerBounds.GateOp.or, [6, 9]⟩,
+    ⟨PEqualNP.CircuitLowerBounds.GateOp.or, [8, 9]⟩,
+    ⟨PEqualNP.CircuitLowerBounds.GateOp.or, [7, 10]⟩,
+    ⟨PEqualNP.CircuitLowerBounds.GateOp.or, [10, 11]⟩,
+    ⟨PEqualNP.CircuitLowerBounds.GateOp.or, [12, 8]⟩,
+    ⟨PEqualNP.CircuitLowerBounds.GateOp.or, [14, 6]⟩,
+    ⟨PEqualNP.CircuitLowerBounds.GateOp.or, [12, 11]⟩,
+    ⟨PEqualNP.CircuitLowerBounds.GateOp.or, [13, 14]⟩,
+    ⟨PEqualNP.CircuitLowerBounds.GateOp.or, [19, 11]⟩,
+    ⟨PEqualNP.CircuitLowerBounds.GateOp.and, [2, 8]⟩,
+    ⟨PEqualNP.CircuitLowerBounds.GateOp.and, [5, 16]⟩,
+    ⟨PEqualNP.CircuitLowerBounds.GateOp.and, [3, 17]⟩,
+    ⟨PEqualNP.CircuitLowerBounds.GateOp.and, [0, 18]⟩,
+    ⟨PEqualNP.CircuitLowerBounds.GateOp.and, [1, 15]⟩,
+    ⟨PEqualNP.CircuitLowerBounds.GateOp.and, [4, 20]⟩,
+    ⟨PEqualNP.CircuitLowerBounds.GateOp.or, [21, 22]⟩,
+    ⟨PEqualNP.CircuitLowerBounds.GateOp.or, [27, 23]⟩,
+    ⟨PEqualNP.CircuitLowerBounds.GateOp.or, [28, 24]⟩,
+    ⟨PEqualNP.CircuitLowerBounds.GateOp.or, [29, 25]⟩,
+    ⟨PEqualNP.CircuitLowerBounds.GateOp.or, [30, 26]⟩
+  ], 31⟩, ?_, ?_, ?_, ?_⟩
+  · simp [PEqualNP.MetaComplexity.Monotone2]
+  · decide
+  · decide
+  · decide
