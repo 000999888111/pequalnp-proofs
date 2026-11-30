@@ -43,5 +43,5 @@ const perms = j.permissions || {};
 const extra = Object.entries(perms).filter(([k, v]) => !(k === 'contents' && v === 'write') && !(k === 'metadata' && v === 'read'));
 if (perms.contents !== 'write' || extra.length) fault('the minted token carries other permissions than contents: write');
 if (!Array.isArray(j.repositories) || j.repositories.length !== 1 || j.repositories[0].full_name !== `${owner}/${name}`) fault('the minted token is not scoped to this one repository');
-if (typeof j.token !== 'string' || !/^[A-Za-z0-9_]{20,255}$/.test(j.token)) fault('the minted token has an unexpected form');
+if (typeof j.token !== 'string' || !/^[A-Za-z0-9_.-]{20,4096}$/.test(j.token)) fault('the minted token has an unexpected form');
 process.stdout.write(j.token);
