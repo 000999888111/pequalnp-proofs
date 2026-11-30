@@ -347,3 +347,71 @@ test('value path rule: a V_ file with a second file in its head is left out', ()
   const { res } = land(w, [e]);
   assert.match(why(res, e.pr), /changes more than one file/);
 });
+
+// ---- THE DRAIN (30 Nov, R-187/R-194): up to 500 entries in one run, the list compressed into the one input, and the
+// heads read in batches (one ls-remote, chunked fetches, parents read once per sha) so 500 fit inside the job ----
+const LBP_MOD = await import('./land-by-push.mjs');
+const { gzipSync } = await import('node:zlib');
+const { readFileSync } = await import('node:fs');
+const { randomBytes } = await import('node:crypto');
+const gz = (list) => 'gz:' + gzipSync(JSON.stringify(list), { level: 9 }).toString('base64');
+const entry = (i, login = 'someone') => ({ pr: String(1000 + i), head: randomBytes(20).toString('hex'), step: `L-meta-${90000 + i}`, path: P(90000 + i), blob: randomBytes(20).toString('hex'), login });
+
+test('drain: the limit is 500 entries; 501 is refused whole', () => {
+  assert.equal(MAX_ENTRIES, 500);
+  const list = Array.from({ length: 500 }, (_, i) => entry(i));
+  assert.equal(parseList(JSON.stringify(list)).length, 500);
+  assert.throws(() => parseList(JSON.stringify(list.concat([entry(500)]))), /1 to 500/);
+});
+
+test('drain: a gz list of 500 entries fits the 65,535-character input even with 500 distinct 39-character logins, and parses to the same list', () => {
+  const list = Array.from({ length: 500 }, (_, i) => entry(i, 'a' + randomBytes(19).toString('hex')));
+  const text = gz(list);
+  assert.ok(text.length <= LBP_MOD.MAX_LIST_CHARS && LBP_MOD.MAX_LIST_CHARS === 65535, String(text.length));
+  assert.deepEqual(parseList(text), parseList(JSON.stringify(list)));
+});
+
+test('drain: a gz list that is not plain base64, not gzip, or decodes past the cap is refused whole', () => {
+  assert.throws(() => parseList('gz:not base64!'), /not plain base64/);
+  assert.throws(() => parseList('gz:' + Buffer.from('plain text').toString('base64')), /does not decompress/);
+  const bomb = 'gz:' + gzipSync(Buffer.alloc(LBP_MOD.MAX_DECODED_BYTES + 1, 0x20)).toString('base64');
+  assert.throws(() => parseList(bomb), /does not decompress/);
+});
+
+test('drain: the workflow takes a list up to the input cap and says 500', () => {
+  const yml = readFileSync(new URL('../workflows/land-by-push.yml', import.meta.url), 'utf8');
+  assert.match(yml, /\[ "\$\{#LAND_LIST\}" -le 65535 \]/);
+  assert.doesNotMatch(yml, /-le 40000/);
+  assert.match(yml, /1 to 500 entries/);
+});
+
+test('drain: forty heads from a gz list land in one push; parents are read in one batch, once per sha across a retry', () => {
+  const w = world(); const list = Array.from({ length: 40 }, () => pr(w, add()));
+  const bad = { ...pr(w, add()), blob: 'f'.repeat(40) };
+  const notMain = pr(w, (work, n) => { add('first')(work, n); writeFileSync(join(work, P(n)), 'x\n'); g(work, ['commit', '-qam', 'second']); return P(n); });
+  const calls = [];
+  const parentsOfMany = (shas) => { calls.push(shas.length); return Object.fromEntries(shas.map((s) => [s, g(w.root, ['--git-dir', w.remote, 'rev-list', '--parents', '-n', '1', s]).split(' ').slice(1)])); };
+  const lines = []; const dir = mkdtempSync(join(w.root, 'store-'));
+  const all = list.concat([bad, notMain]);
+  const res = run({ dir, remote: w.remote, listJson: gz(all), parentsOf: () => { throw new Error('the batch reader must be used'); }, parentsOfMany, log: (s) => lines.push(s), waitMs: () => 0, beforePush: mover(w, 1) });
+  assert.deepEqual(calls, [42]);   // one batch, and the retry read no parent again
+  for (const e of list) assert.equal(why(res, e.pr), 'landed');
+  assert.equal(why(res, bad.pr), 'the added file is not the listed content');
+  assert.equal(why(res, notMain.pr), 'the head is not one commit whose parent is on main');
+  assert.deepEqual(res.map((r) => r.pr), all.map((e) => e.pr));   // the list's order
+  assert.match(lines.join('\n'), /attempt 1: tip [0-9a-f]{10}: refused, not a fast-forward[\s\S]*attempt 2: tip [0-9a-f]{10}: pushed/);
+  const main = g(w.root, ['--git-dir', w.remote, 'rev-parse', 'main']);
+  assert.equal(g(w.root, ['--git-dir', w.remote, 'rev-list', '--count', '--merges', main]), '40');
+});
+
+test('drain: the heads are read with one ls-remote per attempt and chunked fetches, not one call per head', () => {
+  const w = world(); const list = Array.from({ length: 30 }, () => pr(w, add()));
+  const dir = mkdtempSync(join(w.root, 'store-')); const trace = join(w.root, 'trace');
+  const parentsOf = (sha) => g(w.root, ['--git-dir', w.remote, 'rev-list', '--parents', '-n', '1', sha]).split(' ').slice(1);
+  process.env.GIT_TRACE = trace;
+  try { run({ dir, remote: w.remote, listJson: JSON.stringify(list), parentsOf, log: () => {}, waitMs: () => 0 }); } finally { delete process.env.GIT_TRACE; }
+  const t = readFileSync(trace, 'utf8');
+  assert.equal((t.match(/trace: built-in: git ls-remote /g) || []).length, 1);
+  const fetches = (t.match(/trace: built-in: git fetch .*refs\/land\/pr\//g) || []).length;
+  assert.ok(fetches >= 1 && fetches <= Math.ceil(30 / LBP_MOD.FETCH_CHUNK), String(fetches));
+});

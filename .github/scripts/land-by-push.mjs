@@ -19,10 +19,17 @@
 // the old tip is exactly the landed files; the push never forces; a rejected push is rebuilt once on the new tip.
 import { execFileSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
+import { gunzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { FILE_RE, MAX_BYTES } from './outside-guard.mjs';
 
-export const MAX_ENTRIES = 50;
+export const MAX_ENTRIES = 500;
+// THE LIST IN THE ONE INPUT (30 Nov, the drain): GitHub caps a dispatch's inputs at 65,535 characters IN ALL, so more
+// inputs buy nothing; 500 entries are about 104,000 characters of JSON. The intake may send the same JSON gzipped and
+// base64-coded after 'gz:' (500 real-shaped entries: about 41,000 characters; 500 distinct 39-character logins: about
+// 55,000). Decoded here, bounded, then parsed and shape-checked exactly as before; plain JSON is still taken.
+// The character cap is checked by the workflow before this runs; here the decoded size is bounded.
+export const MAX_LIST_CHARS = 65535, MAX_DECODED_BYTES = 512 * 1024;
 const SHA_RE = /^[0-9a-f]{40}$/;
 const PR_RE = /^[1-9][0-9]{0,6}$/;
 const STEP_RE = /^[LR]-[a-z0-9]+(-[a-z0-9]+)*$/;
@@ -58,8 +65,17 @@ export function checkEntry(e) {
   return { pr: String(e.pr), head: e.head, step: e.step, path: e.path, blob: e.blob, login: e.login };
 }
 
-export function parseList(json) {
-  const v = JSON.parse(json);
+export function decodeList(text) {
+  const t = String(text ?? '');
+  if (!t.startsWith('gz:')) return t;
+  const b = t.slice(3);
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b) || b.length % 4 !== 0) throw new Error('the gz list is not plain base64');
+  try { return gunzipSync(Buffer.from(b, 'base64'), { maxOutputLength: MAX_DECODED_BYTES }).toString('utf8'); }
+  catch { throw new Error('the gz list does not decompress within the limit'); }
+}
+
+export function parseList(text) {
+  const v = JSON.parse(decodeList(text));
   if (!Array.isArray(v) || v.length === 0 || v.length > MAX_ENTRIES) throw new Error(`the list must hold 1 to ${MAX_ENTRIES} entries`);
   return v.map(checkEntry);
 }
@@ -104,6 +120,7 @@ export function checkCommitText(raw, names) {
 export function gitIn(dir, auth) {
   const env = { PATH: '/usr/bin:/bin', HOME: dir, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' };
   // The token reaches git as an environment-only header, never on a command line, in a remote URL or in a file.
+  if (process.env.LAND_TEST_FILE_TRANSPORT === '1' && process.env.GIT_TRACE) env.GIT_TRACE = process.env.GIT_TRACE;   // the suite counts git calls
   if (auth) Object.assign(env, { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader', GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${auth}`).toString('base64')}` });
   const base = ['-c', 'core.hooksPath=/dev/null', '-c', 'fetch.fsckObjects=true', '-c', 'transfer.fsckObjects=true', '-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always', '-c', `protocol.file.allow=${process.env.LAND_TEST_FILE_TRANSPORT === '1' ? 'always' : 'never'}`, '-C', dir];
   const git = (args, opts = {}) => execFileSync('git', base.concat(args), { env: { ...env, ...(opts.env || {}) }, encoding: 'utf8', maxBuffer: 8 << 20, stdio: ['ignore', 'pipe', 'pipe'], timeout: opts.timeout ?? 120000 }).replace(/\n$/, '');
@@ -183,6 +200,80 @@ export function apiParents(repo, auth) {
   };
 }
 
+// The same read for MANY heads (30 Nov, the drain): one GraphQL query per 100 heads, the job's App token on curl's
+// standard input as before; the query carries only 40-hex names. Returns { sha: parents } for the heads it read; a
+// head it could not read is absent (the caller treats it as unreadable, as a failed single read was).
+export const PARENTS_CHUNK = 100;
+export function apiParentsMany(repo, auth) {
+  const m = /^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)$/.exec(String(repo));
+  if (!m) throw new Error('no plain repository name');
+  return (shas) => {
+    const got = {};
+    for (let i = 0; i < shas.length; i += PARENTS_CHUNK) {
+      const part = shas.slice(i, i + PARENTS_CHUNK);
+      if (!part.every((s) => SHA_RE.test(s))) throw new Error('no plain sha');
+      const q = `query{repository(owner:"${m[1]}",name:"${m[2]}"){${part.map((s, k) => `c${k}:object(oid:"${s}"){...on Commit{parents(first:2){nodes{oid}}}}`).join(' ')}}}`;
+      let data;
+      try {
+        const outp = execFileSync('curl', ['-sS', '--fail', '--max-time', '60', '-H', 'Accept: application/vnd.github+json', '-H', '@-', '--data-binary', JSON.stringify({ query: q }), 'https://api.github.com/graphql'], { input: `Authorization: Bearer ${auth}\n`, encoding: 'utf8', env: { PATH: '/usr/bin:/bin' }, maxBuffer: 8 << 20 });
+        data = JSON.parse(outp).data?.repository;
+      } catch { data = null; }
+      if (!data) continue;
+      part.forEach((s, k) => { const nodes = data[`c${k}`]?.parents?.nodes; if (Array.isArray(nodes)) got[s] = nodes.map((p) => p.oid); });
+    }
+    return got;
+  };
+}
+
+// THE HEADS, READ IN BATCHES (30 Nov, the drain): the same reads and the same per-head results as the one-by-one reader
+// it replaces, for 500 heads inside the job's time: parents read once per sha (cached across retries, a commit's parents
+// never change); then ONE ls-remote for every pull request still in; then the listed commits fetched FETCH_CHUNK at a
+// time by hash, and a chunk that fails or is slow is fetched again one head at a time with the old 30-second bound, so a
+// bad head costs only itself. A head is still fetched only after its parent is shown on main and its pull request head
+// is read as the listed commit; a head that moved is never fetched.
+export const FETCH_CHUNK = 25;
+export function readHeads(git, list, tip0, parents) {
+  const heads = {};
+  const want = [];
+  for (const e of list) {
+    const p = parents[e.head];
+    if (!Array.isArray(p)) { heads[e.pr] = 'unreadable'; continue; }
+    if (p.length !== 1 || !SHA_RE.test(p[0]) || !git.ok(['merge-base', '--is-ancestor', p[0], tip0])) { heads[e.pr] = 'not one commit on main'; continue; }
+    want.push(e);
+  }
+  const current = {};
+  if (want.length) {
+    try {
+      for (const l of git(['ls-remote', 'origin', ...new Set(want.map((e) => `refs/pull/${e.pr}/head`))], { timeout: 120000 }).split('\n')) {
+        const [sha, ref] = l.split('\t');
+        const n = /^refs\/pull\/([0-9]+)\/head$/.exec(ref || '');
+        if (n) current[n[1]] = (sha || '').trim();
+      }
+    } catch { /* every head below reads as unreadable */ }
+  }
+  const get = [];
+  for (const e of want) {
+    const c = current[e.pr] ?? '';
+    if (!SHA_RE.test(c)) { heads[e.pr] = 'unreadable'; continue; }
+    if (c !== e.head) { heads[e.pr] = c; continue; }
+    get.push(e);
+  }
+  const fetch = (es, timeout) => git.ok(['fetch', '-q', '--no-tags', '--no-recurse-submodules', 'origin', ...es.map((e) => `+${e.head}:refs/land/pr/${e.pr}`)], { timeout });
+  for (let i = 0; i < get.length; i += FETCH_CHUNK) {
+    const part = get.slice(i, i + FETCH_CHUNK);
+    const okAll = fetch(part, 30000 + 4000 * part.length);
+    for (const e of part) {
+      if (okAll || fetch([e], 30000)) heads[e.pr] = git(['rev-parse', `refs/land/pr/${e.pr}`]);
+      else { heads[e.pr] = 'too large or too slow'; continue; }
+      if (heads[e.pr] === e.head && git.ok(['rev-parse', `${e.head}^1`])) {
+        const n = git(['rev-list', '--objects', `${e.head}^1..${e.head}`]).split('\n').filter(Boolean).length;
+        if (n > 16) heads[e.pr] = 'too many objects';
+      }
+    }
+  }
+  return heads;
+}
+
 // THE PUSH, RETRIED ON A FAST-FORWARD REFUSAL ONLY (red team, both seats, 25 Nov): main moves every few seconds while the
 // squash path merges, so a chain built on one tip is often refused as not a fast-forward. The refusal is read from git's
 // own machine status (`git push --porcelain`: flag "!", "[rejected]" with "fetch first" or "non-fast-forward"), never from
@@ -223,7 +314,7 @@ export function remoteRejected(out) {
   return flag === '!' && summary.trim().startsWith('[remote rejected]');
 }
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-export function run({ dir, remote, listJson, extraNames, auth, parentsOf, log = console.log, beforePush = () => {}, maxTries = MAX_TRIES, totalMs = TOTAL_MS, waitMs = () => 500 + Math.floor(Math.random() * 2500), retryRemoteRejected = RETRY_REMOTE_REJECTED_IF_MAIN_MOVED }) {
+export function run({ dir, remote, listJson, extraNames, auth, parentsOf, parentsOfMany, log = console.log, beforePush = () => {}, maxTries = MAX_TRIES, totalMs = TOTAL_MS, waitMs = () => 500 + Math.floor(Math.random() * 2500), retryRemoteRejected = RETRY_REMOTE_REJECTED_IF_MAIN_MOVED }) {
   const list = parseList(listJson);
   const names = reserved(extraNames);
   const git = gitIn(dir, auth);
@@ -237,31 +328,19 @@ export function run({ dir, remote, listJson, extraNames, auth, parentsOf, log = 
   const began = Date.now(); let remoteRetries = 0;
   // A head is fetched only after its parent, read through the API, is shown to be on main: such a head brings one
   // commit, its trees and one file. A fetch that fails or takes over 30 seconds leaves that entry out (red team, 20:13Z).
-  const readHeads = () => {
-  const heads = {};
-  for (const e of list) {
-    let parents;
-    try { parents = parentsOf(e.head); } catch { parents = null; }
-    if (!Array.isArray(parents)) { heads[e.pr] = 'unreadable'; continue; }
-    if (parents.length !== 1 || !SHA_RE.test(parents[0]) || !git.ok(['merge-base', '--is-ancestor', parents[0], tip0])) { heads[e.pr] = 'not one commit on main'; continue; }
-    // The pull request's CURRENT head is read without fetching anything (ls-remote); only the LISTED commit, whose
-    // parents were just read, is fetched, by its hash (red team note, 20:22Z): a head that moved is never fetched.
-    let current = '';
-    try { current = (git(['ls-remote', 'origin', `refs/pull/${e.pr}/head`], { timeout: 30000 }).split('\t')[0] || '').trim(); } catch { current = ''; }
-    if (!SHA_RE.test(current)) { heads[e.pr] = 'unreadable'; continue; }
-    if (current !== e.head) { heads[e.pr] = current; continue; }
-    if (git.ok(['fetch', '-q', '--no-tags', '--no-recurse-submodules', 'origin', `+${e.head}:refs/land/pr/${e.pr}`], { timeout: 30000 })) heads[e.pr] = git(['rev-parse', `refs/land/pr/${e.pr}`]);
-    else { heads[e.pr] = 'too large or too slow'; continue; }
-    if (heads[e.pr] === e.head && git.ok(['rev-parse', `${e.head}^1`])) {
-      const n = git(['rev-list', '--objects', `${e.head}^1..${e.head}`]).split('\n').filter(Boolean).length;
-      if (n > 16) heads[e.pr] = 'too many objects';
-    }
-  }
-  return heads;
+  // The reads are batched (readHeads above); parents are read once per sha for the whole run.
+  const many = parentsOfMany ?? ((shas) => Object.fromEntries(shas.map((s) => { try { return [s, parentsOf(s)]; } catch { return [s, null]; } })));
+  const parents = {};
+  const readParents = () => {
+    const need = [...new Set(list.map((e) => e.head))].filter((s) => !Array.isArray(parents[s]));
+    if (!need.length) return;
+    let got; try { got = many(need) || {}; } catch { got = {}; }
+    for (const s of need) if (Array.isArray(got[s])) parents[s] = got[s];
   };
   for (let attempt = 1; ; attempt++) {
     if (attempt > 1) tip0 = fetchMain();   // a fresh main, then every head and every check again, from the start
-    const heads = readHeads();
+    readParents();
+    const heads = readHeads(git, list, tip0, parents);
     const { tip, results } = buildChain(git, list, heads, tip0, names);
     // Each entry's line is printed BEFORE the push, so a refused push still shows what was judged (rehearsal 1).
     log(report(results));
@@ -292,7 +371,7 @@ if (!ranAsScript(import.meta.url, process.argv[1]) && /(^|[\/\\])land-by-push\.m
 }
 if (ranAsScript(import.meta.url, process.argv[1])) {
   try {
-    run({ dir: process.env.LAND_DIR, remote: process.env.LAND_REMOTE, listJson: process.env.LAND_LIST, extraNames: process.env.LAND_RESERVED_NAMES, auth: process.env.LAND_TOKEN, parentsOf: apiParents(process.env.GITHUB_REPOSITORY, process.env.LAND_TOKEN) });
+    run({ dir: process.env.LAND_DIR, remote: process.env.LAND_REMOTE, listJson: process.env.LAND_LIST, extraNames: process.env.LAND_RESERVED_NAMES, auth: process.env.LAND_TOKEN, parentsOf: apiParents(process.env.GITHUB_REPOSITORY, process.env.LAND_TOKEN), parentsOfMany: apiParentsMany(process.env.GITHUB_REPOSITORY, process.env.LAND_TOKEN) });
     console.log('LAND OK');   // the fixed last line the workflow requires (2026-11-26): silence is never a pass
   } catch (err) {
     console.log(`FAULT: ${String(err.message).replace(/[^A-Za-z0-9 .,:;'()#_-]/g, '?').slice(0, 300)}`);
