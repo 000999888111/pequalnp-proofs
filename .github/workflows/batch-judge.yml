@@ -1,0 +1,80 @@
+# BATCH JUDGE, the stage-3 SPIKE (R-199, R-200, 30 Nov): N pull requests that the authoritative workflow has ALREADY
+# judged, judged again in ONE runner by authoritative.yml's own check-job steps, run verbatim once per file
+# (.github/scripts/batch-judge.py says exactly what differs from N single runs). Started by hand from the base
+# repository with the list tools/batch-replay.py writes. REPLAY ONLY: its verdicts are compared with the single runs'
+# byte for byte and are never read as verdicts (the intake reads the authoritative workflow alone); nothing here
+# writes, lands or records anything.
+name: batch-judge
+
+on:
+  workflow_dispatch:
+    inputs:
+      list:
+        description: 'JSON list from tools/batch-replay.py select, 1 to 25 entries of {pr, gap, kind, cores, read}; kind empty, check or refute only'
+        required: true
+        type: string
+
+# Least privilege, as authoritative.yml: read the code and read the pull requests. This run cannot write anything.
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: batch-judge
+  cancel-in-progress: false
+
+jobs:
+  batch:
+    runs-on: ubuntu-24.04
+    # 25 files at authoritative's worst case would not fit; the spike's lists are 20 files of ~5 minutes each.
+    timeout-minutes: 340
+    env:
+      LIST: ${{ inputs.list }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - name: Refuse a malformed list and a run from another branch
+        run: |
+          set -eu
+          [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ] || { echo "REFUSED: start this run from $DEFAULT_BRANCH"; exit 1; }
+          [ "${#LIST}" -le 40000 ] || { echo "REFUSED: the list is too long"; exit 1; }
+          mkdir -m 700 "$RUNNER_TEMP/batch"
+          printf '%s' "$LIST" > "$RUNNER_TEMP/batch/list.raw"
+          # The same input rules as authoritative.yml's first step, per entry; reductions and surplus runs are not
+          # in the spike (a reduction needs the intake's open claims of its moment, which a replay cannot have).
+          python3 -I - "$RUNNER_TEMP/batch/list.raw" "$RUNNER_TEMP/batch/list.json" <<'EOF'
+          import json, re, sys
+          l = json.load(open(sys.argv[1]))
+          ok = isinstance(l, list) and 1 <= len(l) <= 25
+          keys = {"pr", "gap", "kind", "cores", "read"}
+          for e in l if ok else []:
+              ok = ok and isinstance(e, dict) and set(e) == keys and all(isinstance(e[k], str) for k in keys) \
+                  and re.fullmatch(r"[1-9][0-9]{0,6}", e["pr"]) is not None \
+                  and re.fullmatch(r"L-[a-z0-9]+(-[a-z0-9]+)*", e["gap"]) is not None and len(e["gap"]) <= 64 \
+                  and e["kind"] in ("", "check", "refute") and e["cores"] in ("", "all") and e["read"] in ("", "on", "rd-2")
+          if not ok or len({e["pr"] for e in l}) != len(l):
+              print("REFUSED: the list must be 1 to 25 distinct entries of {pr, gap, kind, cores, read} as authoritative.yml takes them"); sys.exit(1)
+          json.dump(l, open(sys.argv[2], "w"))
+          EOF
+
+      - name: Take the driver and authoritative.yml from this base only (plain git, no stored credential)
+        run: |
+          set -eu
+          git init -q "$RUNNER_TEMP/batch/src"
+          git -C "$RUNNER_TEMP/batch/src" fetch -q --depth 1 --filter=blob:none "https://github.com/${GITHUB_REPOSITORY}.git" "$GITHUB_SHA"
+          git -C "$RUNNER_TEMP/batch/src" show "$GITHUB_SHA:.github/scripts/batch-judge.py" > "$RUNNER_TEMP/batch/batch-judge.py"
+          # authoritative.yml as JSON, read by the runner image's Ruby (stdlib YAML): the driver needs no package.
+          git -C "$RUNNER_TEMP/batch/src" show "$GITHUB_SHA:.github/workflows/authoritative.yml" \
+            | ruby -ryaml -rjson -e 'puts JSON.generate(YAML.safe_load($stdin.read))' > "$RUNNER_TEMP/batch/authoritative.json"
+          rm -rf "$RUNNER_TEMP/batch/src"
+          sha256sum "$RUNNER_TEMP/batch/batch-judge.py" "$RUNNER_TEMP/batch/authoritative.json"
+
+      - name: Judge every file of the list, one fresh locked build and one verifier each
+        env:
+          # The credential of this run, read only. It goes to a file only this account can read; the driver reads it
+          # once, deletes the file, and hands it only to the two authoritative steps whose env names GH_TOKEN.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          ( umask 077; printf '%s' "$GH_TOKEN" > "$RUNNER_TEMP/batch/token" )
+          b="$RUNNER_TEMP/batch"
+          exec env -u GH_TOKEN python3 -I "$b/batch-judge.py" "$b/authoritative.json" "$b/list.json" "$b/token"
