@@ -68,13 +68,34 @@ jobs:
           rm -rf "$RUNNER_TEMP/batch/src"
           sha256sum "$RUNNER_TEMP/batch/batch-judge.py" "$RUNNER_TEMP/batch/authoritative.json"
 
+      - name: Prepare once, phase one (authoritative's steps 1, 2 and 6; the prepared base's key)
+        id: pre
+        run: |
+          set -eu
+          b="$RUNNER_TEMP/batch"
+          exec python3 -I "$b/batch-judge.py" pre "$b/authoritative.json" "$b/list.json" "$b/state.json"
+
+      # authoritative.yml's own step 7, repeated: the same pin, the exact key, the same three folders, restore only
+      # (batch-judge.py refuses to run unless authoritative's step 7 is exactly this).
+      - name: Restore the prepared base (restore only, the exact key)
+        id: restore
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          key: ${{ steps.pre.outputs.key }}
+          path: |
+            /opt/pnp/elan
+            /opt/pnp/base/lean/.lake
+            /opt/pnp/pnp-base.manifest
+
       - name: Judge every file of the list, one fresh locked build and one verifier each
         env:
           # The credential of this run, read only. It goes to a file only this account can read; the driver reads it
           # once, deletes the file, and hands it only to the two authoritative steps whose env names GH_TOKEN.
           GH_TOKEN: ${{ github.token }}
+          RESTORE_HIT: ${{ steps.restore.outputs.cache-hit }}
         run: |
           set -eu
           ( umask 077; printf '%s' "$GH_TOKEN" > "$RUNNER_TEMP/batch/token" )
           b="$RUNNER_TEMP/batch"
-          exec env -u GH_TOKEN python3 -I "$b/batch-judge.py" "$b/authoritative.json" "$b/list.json" "$b/token"
+          exec env -u GH_TOKEN python3 -I "$b/batch-judge.py" main "$b/authoritative.json" "$b/list.json" "$b/state.json" "$b/token"

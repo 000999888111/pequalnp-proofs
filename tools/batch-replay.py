@@ -59,14 +59,17 @@ def single_verdict_block(ls):
 
 
 def batch_blocks(ls):
-    nonce = next(l.split()[2] for l in ls if re.match(r"BATCH-[0-9a-f]{16} NONCE ", l))
+    first = next(l.split() for l in ls if re.match(r"BATCH-[0-9a-f]{16} NONCE ", l))
+    nonce = first[2]
+    # The verdict step's number, from the driver's first line (15 since stage 2; 11 before it printed one).
+    vstep = first[first.index("verdict_step") + 1] if "verdict_step" in first else "11"
     tag = f"BATCH-{nonce}"
     blocks, results, prepare, cur, tainted, done = {}, {}, None, None, set(), False
     for l in ls:
         if l.startswith(tag + " "):
             p = l.split(" ", 2)
             rest = p[2] if len(p) > 2 else ""
-            m = re.match(r"STEP (\S+) 11 (BEGIN|END)", p[1] + " " + rest)
+            m = re.match(rf"STEP (\S+) {vstep} (BEGIN|END)", p[1] + " " + rest)
             if m and m.group(2) == "BEGIN":
                 cur = blocks.setdefault(m.group(1), [])
             elif m:
