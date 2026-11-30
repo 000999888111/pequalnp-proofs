@@ -680,3 +680,26 @@ test(`condition a: at most MAX_PARENTS (${MAX_PARENTS}) heads land in one push; 
   assert.equal(g(w.root, ['--git-dir', w.remote, 'rev-list', '--parents', '-n', '1', main]).split(' ').length, MAX_PARENTS + 2);
   for (const l of lines.filter((x) => /^(landed|in the chain|left out) /.test(x))) assert.ok(ENTRY_RE.test(l), l);
 });
+
+// MAIN AS COMMITS ONLY (30 Nov, LAND-FAST): the first fetch of main brings every commit and no tree; the store then holds
+// the tree of the tip and of each fetched head's parent, and of no other commit of main. Every result is as before.
+test('land-fast: main comes as commits only; the store holds the tip tree and each parent tree, no other tree of main; an old-parent head still lands', () => {
+  const w = world(); const treeOf = (c) => rg(w, ['rev-parse', `${c}^{tree}`]);
+  const bump = (t) => { g(w.work, ['checkout', '-q', 'main']); writeFileSync(join(w.work, 'README'), `${t}\n`); g(w.work, ['commit', '-qam', t]); g(w.work, ['push', '-q', 'origin', 'main']); return g(w.work, ['rev-parse', 'HEAD']); };
+  const c0 = g(w.work, ['rev-parse', 'main']);
+  const c1 = bump('one'); const old = unit(pr(w, add()));          // its parent is c1, two commits behind the tip
+  const c2 = bump('two'); const c3 = bump('three'); const fresh = unit(pr(w, add()));   // its parent is the tip
+  const trace = join(w.root, 'trace'); process.env.GIT_TRACE = trace;
+  let out;
+  try { out = octo(w, [old, fresh], { beforePush: () => { delete process.env.GIT_TRACE; } }); } finally { delete process.env.GIT_TRACE; }
+  assert.deepEqual(out.res, [{ pr: old.pr, landed: true }, { pr: fresh.pr, landed: true }]);
+  assert.deepEqual(rg(w, ['rev-list', '--parents', '-n', '1', out.main]).split(' ').slice(1), [c3, old.head, fresh.head]);
+  const t = readFileSync(trace, 'utf8');
+  assert.equal((t.match(/trace: built-in: git fetch .*--filter=tree:0 .*refs\/heads\/main:refs\/land\/main/g) || []).length, 1);
+  assert.equal((t.match(/trace: built-in: git fetch .*--filter=blob:none .*refs\/heads\/main/g) || []).length, 0);
+  const has = (o) => { try { g(w.root, ['--git-dir', out.dir, 'cat-file', '-e', o], { GIT_NO_LAZY_FETCH: '1' }); return true; } catch { return false; } };
+  for (const c of [c0, c1, c2, c3]) assert.equal(has(c), true);                       // every commit of main: ancestry is whole
+  assert.deepEqual([c0, c1, c2, c3].map((c) => has(treeOf(c))), [false, true, false, true]);
+  assert.equal(rg(w, ['rev-parse', `${out.main}:${old.path}`]), old.blob);
+  assert.equal(rg(w, ['rev-parse', `${out.main}:${fresh.path}`]), fresh.blob);
+});

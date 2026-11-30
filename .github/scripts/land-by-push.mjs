@@ -24,6 +24,11 @@
 // THE LIGHT FETCH (30 Nov, the drain): main is fetched with no file contents (blob:none, a partial store); a head is
 // fetched whole, so the one file it adds is in the store. No check here reads a file of main, and a lazy read of a
 // missing object is turned off (GIT_NO_LAZY_FETCH), so a check that ever needed one fails closed, never fetches.
+// MAIN AS COMMITS ONLY (30 Nov, LAND-FAST): the blob:none fetch of main brought every tree of every commit (57,686 commits,
+// each with its own 2.6 MB Outside folder tree: a 690 MB pack, 5 min 19 s measured, object checking on). No check here
+// reads a tree of main other than the TIP's and the PARENT's of a head it is about to fetch. So main is fetched with
+// tree:0 (every commit, so every ancestry check walks the same history), and those trees are fetched by hash, whole
+// (blob:none), with no "have" lines so the host sends them (fetchTrees). Nothing else of the store's use changes.
 // THE SHAPE (30 Nov, ONETREE): SHAPE 'octopus' (the default) keeps every per-head rule and the pre-push tree check, and
 // writes ONE tree for all heads and ONE merge commit instead of one merge-tree and one merge per head (buildOctopus);
 // 'chain' is all of the above, unchanged, kept as the fallback value of the same constant.
@@ -161,7 +166,20 @@ export function gitIn(dir, auth) {
   git.ok = (args, opts) => { try { git(args, opts); return true; } catch { return false; } };
   // A call whose output is read whether or not it succeeds (git push --porcelain prints its status lines on a refusal too).
   git.out = (args, opts = {}) => { try { return { ok: true, out: git(args, opts) }; } catch (e) { return { ok: false, out: String(e.stdout ?? '') }; } };
+  git.trees = new Set();   // the trees fetchTrees has brought into this store
   return git;
+}
+
+// The WHOLE tree (every folder, no file) of each of `commits`, which are commits of main already in the store: fetched by
+// the tree's hash, read from the commit object itself. No "have" is sent (the noop negotiation, as git's own lazy read
+// does), or the host would send nothing for a tree of a commit we hold. One call for all; a tree is fetched once per run.
+export function fetchTrees(git, commits, timeout) {
+  const need = [...new Set(commits.map((c) => /^tree ([0-9a-f]{40})\n/.exec(git(['cat-file', 'commit', c]))?.[1] ?? ''))].filter((t) => !git.trees.has(t));
+  if (!need.every((t) => SHA_RE.test(t))) return false;
+  if (!need.length) return true;
+  if (!git.ok(['-c', 'fetch.negotiationAlgorithm=noop', 'fetch', '-q', '--no-tags', '--no-recurse-submodules', '--filter=blob:none', '--no-write-fetch-head', 'origin', ...need], { timeout })) return false;
+  for (const t of need) git.trees.add(t);
+  return true;
 }
 
 // (a), (b), (c) and (d) for one fetched head, against the tip it would be merged onto. Returns the merge tree.
@@ -421,7 +439,12 @@ export function readHeads(git, list, tip0, parents, memo) {
   };
   const fetchBlobs = (bs, timeout) => bs.length === 0 || git.ok(['fetch', '-q', '--no-tags', '--no-recurse-submodules', '--no-filter', '--no-write-fetch-head', 'origin', ...new Set(bs)], { timeout });
   for (let i = 0; i < get.length; i += FETCH_CHUNK) {
-    const part = get.slice(i, i + FETCH_CHUNK);
+    // MAIN AS COMMITS ONLY: the tree of each head's parent (shown on main above) first, the chunk in one call and, if
+    // that fails, one by one under the 30-second bound; a head whose parent's tree cannot be fetched is left out as slow.
+    const all = get.slice(i, i + FETCH_CHUNK);
+    const okTrees = fetchTrees(git, all.map((e) => parents[e.head][0]), 30000 + 4000 * all.length);
+    const part = all.filter((e) => okTrees || fetchTrees(git, [parents[e.head][0]], 30000) || ((heads[e.pr] = 'too large or too slow'), false));
+    if (!part.length) continue;
     const okAll = fetch(part, 30000 + 4000 * part.length);
     const got = [];
     for (const e of part) {
@@ -501,7 +524,13 @@ export function run({ dir, remote, listJson, extraNames, auth, parentsOf, parent
   // (30 Nov 00:2xZ) main's first fetch into the empty store is the whole repository (80,000+ files): the default 120 s
   // limit killed trial five at exactly 120 s ('spawnSync git ETIMEDOUT'), with fifty heads chosen and none read yet. Ten minutes,
   // inside the job's own limit; a later fetch of main (a retry) is small.
-  const fetchMain = () => { git(['fetch', '-q', '--no-tags', '--no-recurse-submodules', '--filter=blob:none', 'origin', '+refs/heads/main:refs/land/main'], { timeout: 600000 }); return git(['rev-parse', 'refs/land/main']); };
+  // (LAND-FAST) Commits only (tree:0: 10 s measured against 319 s), then the tip's own tree, whole; no tree is a FAULT.
+  const fetchMain = () => {
+    git(['fetch', '-q', '--no-tags', '--no-recurse-submodules', '--filter=tree:0', 'origin', '+refs/heads/main:refs/land/main'], { timeout: 600000 });
+    const tip = git(['rev-parse', 'refs/land/main']);
+    if (!fetchTrees(git, [tip], 120000)) throw new Error("main's tree could not be fetched: nothing landed");
+    return tip;
+  };
   let tip0 = fetchMain();
   const began = Date.now(); let remoteRetries = 0;
   // A head is fetched only after its parent, read through the API, is shown to be on main: such a head brings one
