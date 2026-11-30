@@ -74,6 +74,8 @@ jobs:
           LAND_REMOTE: https://github.com/${{ github.repository }}.git
           # '1' only in the window of the driver cut that reads 'by our commit' lines (OUR-COMMIT-SWITCH); unset = off
           LAND_OUR_COMMIT: ${{ vars.LAND_OUR_COMMIT }}
+          # 'blobs' only with LAND_OUR_COMMIT '1' (BATCH-FROM-BLOBS: no head fetched, every file by our commit); unset = the octopus
+          LAND_SHAPE: ${{ vars.LAND_SHAPE }}
         shell: bash
         run: |
           # pipefail: a FAULT (exit 3) of the script must fail the job, not be lost in the pipe (red team, 20:13Z).

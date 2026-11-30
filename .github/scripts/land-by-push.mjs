@@ -43,7 +43,7 @@ export const MAX_ENTRIES = 500;
 // THE SHAPE OF THE LANDING (30 Nov, ONETREE; mac.top-left made octopus the default after a sandbox spike: one octopus of
 // 100 real heads, all 100 pull requests marked merged within 1 to 3 s): 'octopus' writes ONE tree and ONE merge commit
 // for all heads (buildOctopus below); 'chain' is the fallback, unchanged (one merge-tree and one merge commit per head).
-export const SHAPES = ['octopus', 'chain'];
+export const SHAPES = ['octopus', 'chain', 'blobs'];
 export const SHAPE = 'octopus';
 // THE LIST IN THE ONE INPUT (30 Nov, the drain): GitHub caps a dispatch's inputs at 65,535 characters IN ALL, so more
 // inputs buy nothing; 500 entries are about 104,000 characters of JSON. The intake may send the same JSON gzipped and
@@ -201,6 +201,65 @@ export function checkHead(git, e, fetched, tip, names) {
   return { tree, ours };
 }
 
+// BATCH-FROM-BLOBS (1 Dec, drain-eng, R-253; top-left's direction): the head read was the batch's wall (a runner measured 510 s for
+// 100 real heads, over 30 minutes for 300: chunk fetches fail on thin-delta bases the light store lacks, then go one head at a time).
+// Every pull request here adds ONE new file, already judged. So under SHAPE 'blobs' NO HEAD IS FETCHED and no head enters main: for
+// each entry ONE GraphQL read (100 entries a call) gives the pull request's state, its head, its changed files (count, path, change
+// type) and the blob at <listed head>:<listed path>; the entry stands only if the pull request is OPEN, its head is the listed head,
+// it changes exactly one file, ADDED, at the listed path, and that blob is the listed blob. Then the listed blobs alone are fetched by
+// hash (no "have", whole objects), each shown present and within the size limit. Every later rule is the octopus's own (a path, pull
+// request or step twice; the path on main; a file/folder clash; the cap), and the landed files go in by ONE one-parent commit of ours
+// (OUR COMMIT's commit, the project identity, a message from the list's fields), so each pull request stays open and the driver closes
+// and records it as landed by our commit (pnp-red's grant of OUR-COMMIT). The tree check before the push is unchanged. It runs only
+// with the switch LAND_OUR_COMMIT (the closing driver), else the run is a FAULT before anything is read.
+export const PULLS_CHUNK = 50;
+export function apiPullsMany(repo, auth) {
+  const m = /^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)$/.exec(String(repo));
+  if (!m) throw new Error('no plain repository name');
+  return (list) => {
+    const got = {};
+    for (let i = 0; i < list.length; i += PULLS_CHUNK) {
+      const part = list.slice(i, i + PULLS_CHUNK);
+      // every value spliced in is shape-checked by checkEntry: digits, 40-hex, an allowed path (no quote, no backslash)
+      if (!part.every((e) => PR_RE.test(e.pr) && SHA_RE.test(e.head) && pathAllowed(e.path) && !/["\\]/.test(e.path))) throw new Error('no plain entry');
+      const q = `query{repository(owner:"${m[1]}",name:"${m[2]}"){${part.map((e, k) => `p${k}:pullRequest(number:${e.pr}){state headRefOid files(first:2){totalCount nodes{path changeType}}} b${k}:object(expression:"${e.head}:${e.path}"){...on Blob{oid}}`).join(' ')}}}`;
+      let data;
+      try {
+        const outp = execFileSync('curl', ['-sS', '--fail', '--max-time', '60', '-H', 'Accept: application/vnd.github+json', '-H', '@-', '--data-binary', JSON.stringify({ query: q }), 'https://api.github.com/graphql'], { input: `Authorization: Bearer ${auth}\n`, encoding: 'utf8', env: { PATH: '/usr/bin:/bin' }, maxBuffer: 8 << 20 });
+        data = JSON.parse(outp).data?.repository;
+      } catch { data = null; }
+      if (!data) continue;
+      part.forEach((e, k) => { const p = data[`p${k}`]; if (p) got[e.pr] = { state: p.state, head: p.headRefOid, files: p.files?.totalCount, path: p.files?.nodes?.[0]?.path, type: p.files?.nodes?.[0]?.changeType, blob: data[`b${k}`]?.oid ?? null }; });
+    }
+    return got;
+  };
+}
+// The verdict of each entry from the pulls read, and its file fetched by hash: { pr: { ours } | { why } }; one fixed reason each.
+export function readBlobs(git, list, pulls) {
+  const own = {}, want = [];
+  for (const e of list) {
+    const p = pulls[e.pr];
+    try {
+      if (!p) out('the head could not be read');
+      if (p.state !== 'OPEN') out('the pull request is not open');
+      if (p.head !== e.head) out('the pull request head moved after the check');
+      if (p.files !== 1 || p.type !== 'ADDED' || p.path !== e.path) out('the pull request does not add exactly the listed file');
+      if (p.blob !== e.blob) out('the added file is not the listed content');
+      want.push(e); own[e.pr] = { ours: 'by our commit, from the file bytes' };
+    } catch (err) { if (!(err instanceof LeftOut)) throw err; own[e.pr] = { why: err.message }; }
+  }
+  const has = (b) => git.ok(['cat-file', '-e', b]);
+  const get = (bs, timeout) => bs.length === 0 || git.ok(['-c', 'fetch.negotiationAlgorithm=noop', 'fetch', '-q', '--no-tags', '--no-recurse-submodules', '--no-filter', '--no-write-fetch-head', 'origin', ...new Set(bs)], { timeout });
+  const need = [...new Set(want.map((e) => e.blob))].filter((b) => !has(b));
+  for (let i = 0; i < need.length; i += 100) { const part = need.slice(i, i + 100); if (!get(part, 30000 + 1000 * part.length)) for (const b of part) get([b], 30000); }
+  for (const e of want) {
+    if (!has(e.blob) || git(['cat-file', '-t', e.blob]) !== 'blob') own[e.pr] = { why: 'the head was too large or too slow to fetch' };
+    else if (Number(git(['cat-file', '-s', e.blob])) > MAX_BYTES) own[e.pr] = { why: 'the added file is larger than the limit' };
+  }
+  stamp(`blobs: ${want.length} entries read plain, ${need.length} files fetched`);
+  return own;
+}
+
 // The checks of one head that never read main's tip: (a), (d), its one parent, (c) against that parent, the size.
 // `parentOnMain` is the one tip-dependent check, kept in its place in the chain's order; the octopus passes none
 // here and check every parent against the tip in one walk (onMain), so this part is computed once per head per run.
@@ -296,7 +355,7 @@ export function buildOctopus(git, list, heads, tip0, names, memo, dir) {
   const twice = (e) => list.some((x) => x !== e && (x.pr === e.pr || x.path === e.path)) ? 'the list names this path or pull request twice'
     : list.some((x) => x !== e && sameStep(x, e)) ? 'the list names this step twice' : null;
   const ok = list.filter((e) => !own[e.pr].why && !twice(e));
-  const parentsOn = onMain(git, ok.map((e) => own[e.pr].parent), tip0);
+  const parentsOn = onMain(git, ok.map((e) => own[e.pr].parent).filter(Boolean), tip0);   // (BATCH-FROM-BLOBS) an entry from the file bytes has none
   const onTip = new Set(ok.length ? git(['ls-tree', '--name-only', '-z', tip0, '--', ...new Set(ok.map((e) => e.path))]).split('\0').filter(Boolean) : []);
   // (pnp-red condition c) A FILE/FOLDER CLASH leaves that ONE entry out, never the batch: a folder on the entry's way that is
   // a file on the tip, or another entry of the list that would sit under this path as a folder.
@@ -312,7 +371,7 @@ export function buildOctopus(git, list, heads, tip0, names, memo, dir) {
       if (twice(e)) out(twice(e));
       const o = own[e.pr];
       if (o.why) out(o.why);
-      if (!parentsOn.has(o.parent)) out("the head's parent is not on main");
+      if (o.parent !== undefined && !parentsOn.has(o.parent)) out("the head's parent is not on main");
       if (onTip.has(e.path)) out('the path already exists on main');
       if (clash(e)) out('the path clashes with a file or folder on main');
       if (landed.length >= MAX_PARENTS) out(`the batch is full: at most ${MAX_PARENTS} heads land in one push`);
@@ -517,12 +576,13 @@ export function remoteRejected(out) {
   return flag === '!' && summary.trim().startsWith('[remote rejected]');
 }
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-export function run({ dir, remote, listJson, extraNames, auth, parentsOf, parentsOfMany, log = console.log, beforePush = () => {}, maxTries = MAX_TRIES, totalMs = TOTAL_MS, waitMs = () => 500 + Math.floor(Math.random() * 2500), retryRemoteRejected = RETRY_REMOTE_REJECTED_IF_MAIN_MOVED, shape = SHAPE, testTamper, ourCommit: allowOurs = OUR_COMMIT }) {
+export function run({ dir, remote, listJson, extraNames, auth, parentsOf, parentsOfMany, pullsOfMany, log = console.log, beforePush = () => {}, maxTries = MAX_TRIES, totalMs = TOTAL_MS, waitMs = () => 500 + Math.floor(Math.random() * 2500), retryRemoteRejected = RETRY_REMOTE_REJECTED_IF_MAIN_MOVED, shape = SHAPE, testTamper, ourCommit: allowOurs = OUR_COMMIT }) {
   if (!SHAPES.includes(shape)) throw new Error('no such shape of landing');
   ourCommit = (allowOurs === true && process.env.LAND_TEST_FILE_TRANSPORT === '1') || ourCommitSwitch() ? true : OUR_COMMIT;   // the suite, or the switch
   const list = parseList(listJson);
   // The octopus keeps, across attempts, what never reads main's tip: the fetched heads and checkOwn's verdicts.
   const memo = shape === 'chain' ? undefined : { fetched: new Map(), own: new Map() };
+  if (shape === 'blobs' && !ourCommit) throw new Error('the blobs shape lands by our commit only: it needs the switch LAND_OUR_COMMIT');
   const names = reserved(extraNames);
   const git = gitIn(dir, auth);
   git(['init', '-q', '--bare', '.']);
@@ -557,9 +617,18 @@ export function run({ dir, remote, listJson, extraNames, auth, parentsOf, parent
   };
   for (let attempt = 1; ; attempt++) {
     if (attempt > 1) tip0 = fetchMain();   // a fresh main, then every head and every check again, from the start
+    let heads;
+    if (shape === 'blobs') {   // (BATCH-FROM-BLOBS) no head fetched. The pulls read and the files are taken ONCE a run (a dry run measured
+      // 20 to 26 s for the read of 300 against main moving every ~5 s): a retry on a moved main re-checks only what reads the tip (the
+      // path on main, a clash, the tree), in about a second. What lands is the listed blob, which never changes; no head enters main.
+      const own = memo.blobsOwn ?? (memo.blobsOwn = readBlobs(git, list, (pullsOfMany ?? (() => ({})))(list)));
+      heads = Object.fromEntries(list.map((e) => [e.pr, `blobs ${attempt}`]));
+      for (const e of list) memo.own.set(`${e.pr} blobs ${attempt}`, own[e.pr]);
+    } else {
     readParents();
     stamp(`attempt ${attempt}: parents read`);
-    const heads = readHeads(git, list, tip0, parents, memo);
+    heads = readHeads(git, list, tip0, parents, memo);
+    }
     stamp(`attempt ${attempt}: heads read`);
     let { tip, results } = memo ? buildOctopus(git, list, heads, tip0, names, memo, dir) : buildChain(git, list, heads, tip0, names);
     // A refusal after this point carries every row, none landed, each saying so (ogchecker-1's case 7).
@@ -604,7 +673,7 @@ if (!ranAsScript(import.meta.url, process.argv[1]) && /(^|[\/\\])land-by-push\.m
 }
 if (ranAsScript(import.meta.url, process.argv[1])) {
   try {
-    run({ dir: process.env.LAND_DIR, remote: process.env.LAND_REMOTE, listJson: process.env.LAND_LIST, extraNames: process.env.LAND_RESERVED_NAMES, auth: process.env.LAND_TOKEN, parentsOf: apiParents(process.env.GITHUB_REPOSITORY, process.env.LAND_TOKEN), parentsOfMany: apiParentsMany(process.env.GITHUB_REPOSITORY, process.env.LAND_TOKEN) });
+    run({ dir: process.env.LAND_DIR, remote: process.env.LAND_REMOTE, listJson: process.env.LAND_LIST, extraNames: process.env.LAND_RESERVED_NAMES, auth: process.env.LAND_TOKEN, parentsOf: apiParents(process.env.GITHUB_REPOSITORY, process.env.LAND_TOKEN), parentsOfMany: apiParentsMany(process.env.GITHUB_REPOSITORY, process.env.LAND_TOKEN), pullsOfMany: apiPullsMany(process.env.GITHUB_REPOSITORY, process.env.LAND_TOKEN), shape: process.env.LAND_SHAPE === 'blobs' ? 'blobs' : SHAPE });
     console.log('LAND OK');   // the fixed last line the workflow requires (2026-11-26): silence is never a pass
   } catch (err) {
     console.log(`FAULT: ${String(err.message).replace(/[^A-Za-z0-9 .,:;'()#_-]/g, '?').slice(0, 300)}`);

@@ -503,7 +503,7 @@ const octo = (w, list, opts = {}) => land(w, list, undefined, { shape: 'octopus'
 
 test('onetree: the shape is a constant, octopus by default (chain the fallback); an unknown shape is refused', () => {
   assert.equal(LBP_MOD.SHAPE, 'octopus');
-  assert.deepEqual(LBP_MOD.SHAPES, ['octopus', 'chain']);
+  assert.deepEqual(LBP_MOD.SHAPES, ['octopus', 'chain', 'blobs']);   // (BATCH-FROM-BLOBS) 'blobs' only by LAND_SHAPE, never the default
   const w = world(); const before = rg(w, ['rev-parse', 'main']); const a = unit(pr(w, add())), b = unit(pr(w, add()));
   const dir = mkdtempSync(join(w.root, 'store-'));
   const parentsOf = (sha) => rg(w, ['rev-list', '--parents', '-n', '1', sha]).split(' ').slice(1);
