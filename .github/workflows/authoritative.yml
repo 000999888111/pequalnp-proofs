@@ -118,11 +118,19 @@ jobs:
         run: |
           set -eu
           # No checkout action: plain git leaves no credential in .git for later steps to find.
+          # SPARSE AND BLOBLESS (stage 2): the commit's trees whole, the bytes of every file but the outside folder
+          # (lean/PEqualNP/Outside/, tens of thousands of files, of which a run reads a handful). The outside files the
+          # guard reads are checked out from this commit just before the guard reads them (base-verify.mjs
+          # materialise), and "is this path on the base" is asked of the commit's tree (base-verify.mjs on-tree),
+          # never of the folder. The remote is the plain public address, no credential.
           git init -q "$W/base"
-          git -C "$W/base" fetch -q --depth 1 "https://github.com/${GITHUB_REPOSITORY}.git" "$GITHUB_SHA"
+          git -C "$W/base" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -C "$W/base" sparse-checkout set --no-cone '/*' '!/lean/PEqualNP/Outside/'
+          GIT_TERMINAL_PROMPT=0 git -C "$W/base" fetch -q --no-tags --depth 1 --filter=blob:none origin "$GITHUB_SHA"
           git -C "$W/base" checkout -q --detach FETCH_HEAD
           [ "$(git -C "$W/base" rev-parse HEAD)" = "$GITHUB_SHA" ]
-          echo "base commit: $GITHUB_SHA"
+          [ ! -e "$W/base/lean/PEqualNP/Outside" ] || { echo "FAULT: the sparse base checkout holds the outside folder"; exit 1; }
+          echo "base commit: $GITHUB_SHA (sparse: the outside folder is not checked out)"
 
       - name: Read the pull request through the API and refuse anything but one added proof file
         env:
@@ -131,7 +139,7 @@ jobs:
         run: |
           set -eu
           exec > >(tee -a "$RUNNER_TEMP/steps.log") 2>&1   # kept for the verdict step
-          get() { curl -sSf --proto '=https' --max-redirs 0 --max-filesize 20000000 \
+          get() { curl -sSf --proto '=https' --max-redirs 0 --max-filesize 20000000 --retry 3 --retry-all-errors \
                     -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
                     -H "X-GitHub-Api-Version: 2022-11-28" -o "$2" "$API/repos/$GITHUB_REPOSITORY/$1"; }
           get "pulls/$PR" "$W/api/pr.json"
@@ -185,12 +193,22 @@ jobs:
               && [ "$(tail -n 1 "$W/api/claims.out")" = "GUARD OK: claims" ] \
               || { sed 's/^REFUSED: /  /' "$W/api/claims.out"; echo "FAULT: the open claims from the intake are malformed; nothing was judged"; exit 1; }
             cat "$W/api/claims.out"
+            # The number check lists the base's outside folder: on the sparse tree, every entry of this reduction's
+            # stem is checked out from the commit first, so the listing holds every k on the base.
+            node "$W/base/.github/scripts/base-verify.mjs" materialise "$W/base" stem "$(cat "$W/in/pr.file")" \
+              || { echo "FAULT: the base's files of this reduction's stem could not be checked out; nothing was judged"; exit 1; }
             guard number "$(cat "$W/in/pr.file")" "$W/base" "$W/api/open.json" "$PR"
             ;;
           esac
           # A surplus run judges a second file of a unit whose first file may already be on the base: the judged bytes replace
           # it in this run's copy only (installed below), and the guard holds the run to kind surplus from the desk's own row.
-          [ "$KIND" = surplus ] || [ ! -e "$W/base/$(cat "$W/in/pr.file")" ] || { echo "REFUSED: the file already exists in the base"; exit 1; }
+          # Asked of the base commit's TREE, not of the folder: on the sparse tree a file on the base is not checked out,
+          # so a test of the folder would pass it (tests/prepared-base.test.sh shows both).
+          if [ "$KIND" != surplus ]; then
+            on=$(node "$W/base/.github/scripts/base-verify.mjs" on-tree "$W/base" "$(cat "$W/in/pr.file")") \
+              || { echo "FAULT: the base commit's tree could not be read; nothing was judged"; exit 1; }
+            case "$on" in absent) ;; present) echo "REFUSED: the file already exists in the base"; exit 1 ;; *) echo "FAULT: the base commit's tree gave no answer; nothing was judged"; exit 1 ;; esac
+          fi
 
       - name: Download that one file as data
         env:
@@ -201,7 +219,7 @@ jobs:
           blob=$(cat "$W/in/pr.blob")
           # The content is fetched by its hash, as bytes, into a plain file this run creates.
           # Whatever the pull request made of the path (a link, a mode), only bytes arrive.
-          curl -sSf --proto '=https' --max-redirs 0 --max-filesize 524288 \
+          curl -sSf --proto '=https' --max-redirs 0 --max-filesize 524288 --retry 3 --retry-all-errors \
             -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw+json" \
             -H "X-GitHub-Api-Version: 2022-11-28" -o "$W/in/proof.lean" "$API/repos/$GITHUB_REPOSITORY/git/blobs/$blob"
           [ "$(wc -c < "$W/in/proof.lean")" -le 524288 ] || { echo "REFUSED: the file is larger than 512 KiB"; exit 1; }
@@ -237,9 +255,100 @@ jobs:
           # (in/outside-imports.txt, built only by the checker's build in the locked step, as the
           # locked account). It refuses an outside module whose text fails the proof-file rules,
           # and a base module that imports an outside one.
+          # On the sparse tree the outside modules it reads are checked out from the commit first: every listed one,
+          # and every outside module named in a file so checked out, until nothing is new (a superset of its reads).
+          node "$W/base/.github/scripts/base-verify.mjs" materialise "$W/base" listed "$W/in/imports.json" \
+            || { echo "FAULT: the listed outside modules could not be checked out from the base; nothing was judged"; exit 1; }
           guard closure "$W/base" "$W/in/imports.json" "$(cat "$W/in/pr.file")" "$W/in" "$(cat "$W/in/gap.kind")"
 
+      # THE PREPARED BASE (stage 2): the pinned toolchain and lean/.lake (Mathlib fetched, checklemma and the
+      # definitions root built) as prepare-base.yml made them on the default branch, from the Actions cache. RESTORE
+      # ONLY (this job never saves, and the restore action has no post step), by the EXACT key and no other, and
+      # used only when every restored file matches the manifest of that key (base-verify.mjs verify) and Lake would
+      # build nothing of the prepared targets. Anything else (no entry, a failed download, one changed byte, a
+      # missing, extra or retyped file, a symlink, a mode, a manifest of another key, a needed rebuild): the restored
+      # folders are deleted and today's two cold steps run, unchanged. Writing outside those folders is a FAULT.
+      - name: The prepared base's key, and the folder as it is before the restore
+        id: basekey
+        run: |
+          set -eu
+          for p in "$W/elan" "$W/base/lean/.lake" "$W/pnp-base.manifest"; do
+            [ ! -e "$p" ] && [ ! -L "$p" ] || { echo "FAULT: $p exists before the restore"; exit 1; }
+          done
+          # THE REFERENCES THE RESTORE IS JUDGED BY (og-validate-oncall, 30 Nov): the restore runs as this account and can
+          # write anything this account can, a folder of mode 0700 included. So node, base-verify.mjs, the snapshot of W
+          # before the restore and their digests are put, BEFORE the restore, into a folder outside W that ROOT owns
+          # (0755, files 0555/0444): this account can neither change nor add a file there, and the probe below shows it
+          # on every run (a write that succeeds is a FAULT). Only these references judge the restore.
+          ref=/opt/pnp-ref
+          [ ! -e "$ref" ] && [ ! -L "$ref" ] || { echo "FAULT: $ref exists before the references are made"; exit 1; }
+          sudo install -d -o root -g root -m 0755 "$ref"
+          sudo install -o root -g root -m 0555 "$(readlink -f "$(command -v node)")" "$ref/node"
+          sudo install -o root -g root -m 0444 "$W/base/.github/scripts/base-verify.mjs" "$ref/base-verify.mjs"
+          "$ref/node" "$ref/base-verify.mjs" snapshot "$RUNNER_TEMP/w-before.tmp" "$W" "$W/elan" "$W/base/lean/.lake" "$W/pnp-base.manifest"
+          sudo install -o root -g root -m 0444 "$RUNNER_TEMP/w-before.tmp" "$ref/w-before.list"; rm -f "$RUNNER_TEMP/w-before.tmp"
+          ( cd "$ref" && sha256sum node base-verify.mjs w-before.list ) > "$RUNNER_TEMP/ref.tmp"
+          sudo install -o root -g root -m 0444 "$RUNNER_TEMP/ref.tmp" "$ref/ref.sha256"; rm -f "$RUNNER_TEMP/ref.tmp"
+          # THE PROBE: as this account (the restore's), no reference can be written and no file made in the folder.
+          for f in node base-verify.mjs w-before.list ref.sha256; do
+            if ( : >> "$ref/$f" ) 2>/dev/null; then echo "FAULT: this account can write $ref/$f; nothing was judged"; exit 1; fi
+          done
+          if ( : > "$ref/probe" ) 2>/dev/null; then echo "FAULT: this account can make a file in $ref; nothing was judged"; exit 1; fi
+          [ "$(stat -c '%U %a' "$ref")" = "root 755" ] || { echo "FAULT: $ref is not root's, mode 755"; exit 1; }
+          echo "references for the restore: root-owned in $ref, not writable by this account (probed)"
+          "$ref/node" "$ref/base-verify.mjs" key "$W/base" > "$RUNNER_TEMP/base.key"
+          cat "$RUNNER_TEMP/base.key"
+          k=$(tail -n 1 "$RUNNER_TEMP/base.key")
+          printf '%s' "$k" | grep -Eqx 'pnp-base-v1-[0-9a-f]{64}' || { echo "FAULT: the prepared base's key could not be made"; exit 1; }
+          echo "key=$k" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the prepared base (restore only, the exact key)
+        id: restore
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          key: ${{ steps.basekey.outputs.key }}
+          path: |
+            /opt/pnp/elan
+            /opt/pnp/base/lean/.lake
+            /opt/pnp/pnp-base.manifest
+
+      - name: Verify the prepared base, or set it aside for today's cold steps
+        id: verify
+        env:
+          KEY: ${{ steps.basekey.outputs.key }}
+          HIT: ${{ steps.restore.outputs.cache-hit }}
+        run: |
+          set -eu
+          ref=/opt/pnp-ref
+          [ "$(stat -c '%U %a' "$ref")" = "root 755" ] && ( cd "$ref" && sha256sum -c --quiet --strict ref.sha256 ) \
+            || { echo "FAULT: the root-owned references changed during the restore; nothing was judged"; exit 1; }
+          "$ref/node" "$ref/base-verify.mjs" snapshot "$RUNNER_TEMP/w-after.list" "$W" "$W/elan" "$W/base/lean/.lake" "$W/pnp-base.manifest"
+          cmp -s "$ref/w-before.list" "$RUNNER_TEMP/w-after.list" \
+            || { echo "FAULT: the restore changed files outside the prepared base's folders; nothing was judged"; exit 1; }
+          ok=no; t0=$(date +%s)
+          if [ "$HIT" = true ]; then
+            if "$ref/node" "$ref/base-verify.mjs" verify "$KEY" "$W/pnp-base.manifest" "$W/elan" "$W/base/lean/.lake"; then
+              tc=$(cd "$W/base/lean" && ELAN_HOME="$W/elan" "$W/elan/bin/elan" which lake) && tc=$(dirname "$tc") || tc=
+              # Lake must find the prepared targets up to date: nothing to build, nothing to fetch.
+              if [ -n "$tc" ] && [ -x "$tc/lake" ] && [ -x "$tc/lean" ] \
+                 && ( cd "$W/base/lean" && PATH="$tc:$PATH" LAKE_ARTIFACT_CACHE=false "$tc/lake" build --no-build checklemma +Mathlib +PEqualNP.Defs ); then
+                ok=yes; echo "TC_BIN=$tc" >> "$GITHUB_ENV"
+              else
+                echo "the prepared base: Lake would build or fetch part of it (or its toolchain is not there); today's cold steps run"
+              fi
+            else
+              echo "the prepared base did not verify; today's cold steps run"
+            fi
+          else
+            echo "no prepared base for this key (or its download failed); today's cold steps run"
+          fi
+          if [ "$ok" = yes ]; then rm -f "$W/pnp-base.manifest"; else rm -rf "$W/elan" "$W/base/lean/.lake" "$W/pnp-base.manifest"; fi
+          echo "prepared base used: $ok (this step took $(( $(date +%s) - t0 )) s)"
+          echo "ok=$ok" >> "$GITHUB_OUTPUT"
+
       - name: Install the pinned Lean toolchain
+        if: steps.verify.outputs.ok != 'yes'
         run: |
           set -eu
           export ELAN_HOME="$W/elan"
@@ -254,11 +363,60 @@ jobs:
           echo "TC_BIN=$tc" >> "$GITHUB_ENV"
 
       - name: Fetch the prebuilt Mathlib and build the trusted parts
+        if: steps.verify.outputs.ok != 'yes'
         run: |
           set -eu
           cd "$W/base/lean"
           export PATH="$TC_BIN:$PATH" PEQUALNP_REAL_LAKE="$TC_BIN/lake" PEQUALNP_HOME="$W/queue" LAKE_ARTIFACT_CACHE=false
           "$TC_BIN/lake" exe cache get
+          # Base code only: the verifier, the definitions, and the base modules the gap lets the
+          # file import (in/base-imports.txt). The proof file is not in the tree yet, so nothing
+          # of it is compiled here. No outside-written module is named here, and none is reached:
+          # the guard refused a base module that imports one. Listed outside modules are built
+          # in the locked step, by the checker's own build of the proof file.
+          # The whole of Mathlib is named too: the cache does not carry every hash file Lake
+          # keeps beside a module, and Lake writes a missing one the first time it replays that
+          # module. That must happen here, as this account, because the locked account cannot
+          # write under the library (it failed there on two modules: permission denied).
+          set -- checklemma +Mathlib +PEqualNP.Defs
+          while IFS= read -r m; do if [ -n "$m" ]; then set -- "$@" "+$m"; fi; done < "$W/in/base-imports.txt"
+          # CONTAINMENT: during this build the folder of outside-written files is not in the tree
+          # (moved aside, one rename on the same disk; the guard step has already read it). Should
+          # anything built here import an outside module after all, Lean finds no such module and
+          # the build fails, so this step fails: it can never compile one. The folder is put back
+          # when this step ends, however it ends, before the steps that need it (the lock step
+          # puts the proof file into it, and hashes the listed outside sources).
+          aside="$W/aside"; mkdir "$aside"
+          # Put back onto an empty place only: were a folder of that name there (something made it
+          # during the build), mv would nest the saved folder inside it and the check would pass.
+          restore() {
+            if [ -e "$aside/Outside" ]; then
+              if [ -e PEqualNP/Outside ] || [ -L PEqualNP/Outside ]; then echo "FAULT: a folder of outside files appeared during the base build; the saved one was not put back"; exit 1; fi
+              mv "$aside/Outside" PEqualNP/Outside
+            fi
+          }
+          trap restore EXIT
+          moved=no; if [ -e PEqualNP/Outside ]; then mv PEqualNP/Outside "$aside/Outside"; moved=yes; fi
+          [ ! -e PEqualNP/Outside ] || { echo "FAULT: the folder of outside files could not be moved aside"; exit 1; }
+          ../tools/bin/lake build "$@"
+          restore; trap - EXIT
+          if [ "$moved" = yes ]; then
+            [ -d PEqualNP/Outside ] && [ ! -e "$aside/Outside" ] || { echo "FAULT: the folder of outside files was not put back"; exit 1; }
+          fi
+          # A tripwire as well: nothing under PEqualNP/Outside may have been built here.
+          if [ -n "$(find .lake/build/lib/lean/PEqualNP/Outside .lake/build/ir/PEqualNP/Outside -type f 2>/dev/null | head -n 1)" ]; then
+            echo "FAULT: the base step built an outside-written module; stopping before anything else runs"; exit 1
+          fi
+
+      # THE SAME STEP ON THE VERIFIED PREPARED BASE: the cold step's text with its one `lake exe cache get` line left
+      # out (tests/prepared-base.test.sh holds it to that): Mathlib, checklemma and the definitions root are there and
+      # up to date, so this build makes only the base modules the gap lists, with the outside folder moved aside.
+      - name: Build the trusted parts on the verified prepared base
+        if: steps.verify.outputs.ok == 'yes'
+        run: |
+          set -eu
+          cd "$W/base/lean"
+          export PATH="$TC_BIN:$PATH" PEQUALNP_REAL_LAKE="$TC_BIN/lake" PEQUALNP_HOME="$W/queue" LAKE_ARTIFACT_CACHE=false
           # Base code only: the verifier, the definitions, and the base modules the gap lets the
           # file import (in/base-imports.txt). The proof file is not in the tree yet, so nothing
           # of it is compiled here. No outside-written module is named here, and none is reached:
@@ -346,7 +504,16 @@ jobs:
         run: |
           set -eu
           file=$(cat "$W/in/pr.file")
+          # On the sparse tree the outside folder exists only when a listed module was checked out into it.
+          mkdir -p "$(dirname "$W/base/$file")"
           install -m 0644 "$W/in/proof.lean" "$W/base/$file"
+          # NO LAZY FETCH from here on (stage 2): the base is blobless, and its remote would fetch any missing object
+          # over the network for a git call the checker makes. Removed before any outside code runs: a git call that
+          # needs a blob not here now fails, and the check ends as a FAULT, never by a silent fetch.
+          git -C "$W/base" remote remove origin
+          git -C "$W/base" config --unset extensions.partialclone || true
+          [ -z "$(git -C "$W/base" remote)" ] && [ -z "$(git -C "$W/base" config --get extensions.partialclone || true)" ] \
+            || { echo "FAULT: the base still has a remote to fetch from; nothing was judged"; exit 1; }
           # git refuses a tree owned by another account unless told the tree is safe.
           printf '[safe]\n\tdirectory = *\n' > "$W/in/gitconfig"
           # The account the hostile compile runs as. It has no sudo and owns almost nothing.
@@ -858,17 +1025,22 @@ jobs:
       - name: Check out the BASE only (plain git, no stored credentials)
         run: |
           set -eu
+          # SPARSE AND BLOBLESS, as the check job's: this job reads no file of the outside folder (its tools are
+          # tools/read-*.sh and the producer ids it names are read from the commit's tree by git rev-parse).
           git init -q "$W/base"
-          git -C "$W/base" fetch -q --depth 1 "https://github.com/${GITHUB_REPOSITORY}.git" "$GITHUB_SHA"
+          git -C "$W/base" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -C "$W/base" sparse-checkout set --no-cone '/*' '!/lean/PEqualNP/Outside/'
+          GIT_TERMINAL_PROMPT=0 git -C "$W/base" fetch -q --no-tags --depth 1 --filter=blob:none origin "$GITHUB_SHA"
           git -C "$W/base" checkout -q --detach FETCH_HEAD
           [ "$(git -C "$W/base" rev-parse HEAD)" = "$GITHUB_SHA" ]
+          [ ! -e "$W/base/lean/PEqualNP/Outside" ] || { echo "READ-JOB: the sparse base checkout holds the outside folder; no receipt"; exit 1; }
 
       - name: Read the pull request's identity and fetch the one file as data
         env:
           GH_TOKEN: ${{ github.token }}   # read only, this step alone
         run: |
           set -eu
-          get() { curl -sSf --proto '=https' --max-redirs 0 --max-filesize 20000000 \
+          get() { curl -sSf --proto '=https' --max-redirs 0 --max-filesize 20000000 --retry 3 --retry-all-errors \
                     -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
                     -H "X-GitHub-Api-Version: 2022-11-28" -o "$2" "$API/repos/$GITHUB_REPOSITORY/$1"; }
           get "pulls/$PR" "$W/api/pr.json"
@@ -903,7 +1075,7 @@ jobs:
             || { echo "READ-JOB: the pull request did not pass the guard; no receipt"; exit 1; }
           blob=$(cat "$W/in/pr.blob")
           printf '%s' "$blob" | grep -Eqx '[0-9a-f]{40}' || { echo "READ-JOB: no content hash; no receipt"; exit 1; }
-          curl -sSf --proto '=https' --max-redirs 0 --max-filesize 524288 \
+          curl -sSf --proto '=https' --max-redirs 0 --max-filesize 524288 --retry 3 --retry-all-errors \
             -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw+json" \
             -H "X-GitHub-Api-Version: 2022-11-28" -o "$W/rd/proof.lean" "$API/repos/$GITHUB_REPOSITORY/git/blobs/$blob"
           [ "$(wc -c < "$W/rd/proof.lean")" -le 524288 ] || { echo "READ-JOB: larger than 512 KiB; no receipt"; exit 1; }

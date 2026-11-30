@@ -1,0 +1,154 @@
+# THE PREPARED BASE (stage 2 of the judge's speed plan). Run ONLY on the default branch, with no input from any pull
+# request and no outside code in its tree: it installs the pinned toolchain and builds checklemma, Mathlib and the
+# definitions root exactly as authoritative.yml's cold steps do, at the same absolute folder W=/opt/pnp, writes a
+# MANIFEST (path, mode, size, sha256 of every file under the saved folders; a symlink refuses the save), and saves the
+# two folders and the manifest to the Actions cache under a key that names the runner, the pinned elan and the git
+# entry of every base file that build reads (.github/scripts/base-verify.mjs key). authoritative.yml's check job
+# RESTORES that entry by the exact key only, re-hashes every restored file against the manifest, and runs its own
+# cold steps unchanged whenever anything differs. Nothing here ever reads, fetches or builds a contributor's file.
+#
+# WHO CAN WRITE A CACHE ENTRY authoritative.yml can read: only a run on the default branch (an entry of another
+# branch or of a pull request is not visible to a run on main). Runs on main: this file; authoritative.yml, whose
+# only outside code runs as another account, with no network and an emptied environment, and which saves nothing;
+# library-build.yml, likewise locked; land-by-push.yml, which builds nothing; read-diagnostic.yml, which compiles
+# nothing; advisory.yml, whose first step stops every run (tests/prepared-base.test.sh holds all of this).
+name: prepare-base
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - lean/lean-toolchain
+      - lean/lake-manifest.json
+      - lean/lakefile.toml
+      - lean/lakefile.lean
+      - lean/CheckLemma.lean
+      - lean/PEqualNP/Defs.lean
+      - lean/PEqualNP/Defs/**
+      - tools/bin/lake
+      - tools/build.sh
+      - .github/scripts/install-elan.sh
+      - .github/scripts/base-verify.mjs
+      - .github/workflows/prepare-base.yml
+  # An entry unused for 7 days, or pushed out by the size limit, is made again within 6 hours without a push.
+  schedule:
+    - cron: '17 */6 * * *'
+  # By hand, from the default branch only (the first step refuses any other ref).
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prepare-base
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      W: /opt/pnp
+      # THE PINNED ELAN: the same two lines as authoritative.yml (the test holds them equal). Both are in the key.
+      ELAN_VERSION: v4.4.0
+      ELAN_SHA256: 0e8250aa2be86c7af929ade68db617af9edc8b9ccf6eaf5ece228250d0d032e2
+    steps:
+      - name: Refuse a run from another branch
+        run: |
+          set -eu
+          # Only the default branch holds the build as it was reviewed, and only its runs write entries main can read.
+          [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ] || { echo "REFUSED: start this run from $DEFAULT_BRANCH"; exit 1; }
+          sudo mkdir -p "$W" && sudo chown "$(id -u):$(id -g)" "$W"
+
+      - name: Check out the BASE only (plain git, no stored credentials)
+        run: |
+          set -eu
+          # As authoritative.yml's check job: sparse and blobless, so the outside folder is NOT in this tree at all.
+          git init -q "$W/base"
+          git -C "$W/base" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -C "$W/base" sparse-checkout set --no-cone '/*' '!/lean/PEqualNP/Outside/'
+          GIT_TERMINAL_PROMPT=0 git -C "$W/base" fetch -q --no-tags --depth 1 --filter=blob:none origin "$GITHUB_SHA"
+          git -C "$W/base" checkout -q --detach FETCH_HEAD
+          [ "$(git -C "$W/base" rev-parse HEAD)" = "$GITHUB_SHA" ]
+          [ ! -e "$W/base/lean/PEqualNP/Outside" ] || { echo "FAULT: the outside folder is in the tree; nothing is prepared"; exit 1; }
+          echo "base commit: $GITHUB_SHA"
+
+      - name: The key
+        id: basekey
+        run: |
+          set -eu
+          node "$W/base/.github/scripts/base-verify.mjs" key "$W/base" > "$RUNNER_TEMP/base.key"
+          cat "$RUNNER_TEMP/base.key"
+          k=$(tail -n 1 "$RUNNER_TEMP/base.key")
+          printf '%s' "$k" | grep -Eqx 'pnp-base-v1-[0-9a-f]{64}' || { echo "FAULT: the key could not be made"; exit 1; }
+          echo "key=$k" >> "$GITHUB_OUTPUT"
+
+      - name: Is there an entry for this key already
+        id: lookup
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          key: ${{ steps.basekey.outputs.key }}
+          lookup-only: true
+          path: |
+            /opt/pnp/elan
+            /opt/pnp/base/lean/.lake
+            /opt/pnp/pnp-base.manifest
+
+      - name: Install the pinned Lean toolchain
+        if: steps.lookup.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          export ELAN_HOME="$W/elan"
+          # INSTALLER PIN (red team ruling): elan of a named release, its sha256 checked before anything of it
+          # is extracted or run; any other bytes are a FAULT (.github/scripts/install-elan.sh, which also retries a
+          # failed download: about one run in ten failed on it for twelve minutes on 2026-11-25).
+          sh "$W/base/.github/scripts/install-elan.sh" "$ELAN_VERSION" "$ELAN_SHA256" "$ELAN_HOME" "$(cat "$W/base/lean/lean-toolchain")"
+          cd "$W/base/lean"
+          # The real binaries of the pinned toolchain, so the check does not depend on a launcher.
+          tc=$(dirname "$("$ELAN_HOME/bin/elan" which lake)")
+          [ -x "$tc/lake" ] && [ -x "$tc/lean" ]
+          echo "TC_BIN=$tc" >> "$GITHUB_ENV"
+
+      - name: Fetch the prebuilt Mathlib and build checklemma and the definitions root
+        if: steps.lookup.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          cd "$W/base/lean"
+          export PATH="$TC_BIN:$PATH" PEQUALNP_REAL_LAKE="$TC_BIN/lake" PEQUALNP_HOME="$W/queue" LAKE_ARTIFACT_CACHE=false
+          [ ! -e PEqualNP/Outside ] && [ ! -L PEqualNP/Outside ] || { echo "FAULT: a folder of outside files is in the tree"; exit 1; }
+          "$TC_BIN/lake" exe cache get
+          # The judge's base build, as authoritative.yml runs it, without the gap's base modules (each run builds
+          # those itself, on the restored base).
+          ../tools/bin/lake build checklemma +Mathlib +PEqualNP.Defs
+          # A tripwire as well: nothing under PEqualNP/Outside may have been built here.
+          if [ -n "$(find .lake/build/lib/lean/PEqualNP/Outside .lake/build/ir/PEqualNP/Outside -type f 2>/dev/null | head -n 1)" ]; then
+            echo "FAULT: the base step built an outside-written module; stopping before anything else runs"; exit 1
+          fi
+          [ ! -e PEqualNP/Outside ] && [ ! -L PEqualNP/Outside ] || { echo "FAULT: a folder of outside files appeared during the build"; exit 1; }
+          # The key covers the sources of CheckLemma and the definitions root: the project's build folder holds
+          # nothing else. And the result is up to date in Lake's own eyes (what a check job will ask again).
+          node "$W/base/.github/scripts/base-verify.mjs" project-only "$W/base/lean"
+          "$TC_BIN/lake" build --no-build checklemma +Mathlib +PEqualNP.Defs
+          # Nothing of the queue or of a check is saved.
+          [ ! -e .lake/check.lock ] || { echo "FAULT: a check lock is in the build folder"; exit 1; }
+
+      - name: Write the manifest and check it
+        if: steps.lookup.outputs.cache-hit != 'true'
+        env:
+          KEY: ${{ steps.basekey.outputs.key }}
+        run: |
+          set -eu
+          node "$W/base/.github/scripts/base-verify.mjs" manifest "$KEY" "$W/pnp-base.manifest" "$W/elan" "$W/base/lean/.lake"
+          node "$W/base/.github/scripts/base-verify.mjs" verify "$KEY" "$W/pnp-base.manifest" "$W/elan" "$W/base/lean/.lake"
+          du -sh "$W/elan" "$W/base/lean/.lake" "$W/pnp-base.manifest"
+
+      - name: Save the prepared base
+        if: steps.lookup.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          key: ${{ steps.basekey.outputs.key }}
+          path: |
+            /opt/pnp/elan
+            /opt/pnp/base/lean/.lake
+            /opt/pnp/pnp-base.manifest
