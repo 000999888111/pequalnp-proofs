@@ -52,7 +52,10 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: authoritative-${{ inputs.pr }}
+  # The pool's SHADOW of a pull request (pool=pnp-gcp, never evidence) gets a group of its own: one group keeps only one
+  # PENDING run, so a shadow queued behind a pending hosted run would cancel the hosted one. Every other run keeps
+  # exactly today's group, so hosted runs of one pull request still wait for each other.
+  group: authoritative-${{ inputs.pr }}${{ inputs.pool == 'pnp-gcp' && '-gcp' || '' }}
   cancel-in-progress: false
 
 jobs:
@@ -325,6 +328,80 @@ jobs:
           ref=/opt/pnp-ref
           [ "$(stat -c '%U %a' "$ref")" = "root 755" ] && ( cd "$ref" && sha256sum -c --quiet --strict ref.sha256 ) \
             || { echo "FAULT: the root-owned references changed during the restore; nothing was judged"; exit 1; }
+          # THE BAKED BASE (GCP judge pool): when the cache gave no hit, a machine image of ours may carry the prepared base
+          # for the EXACT key in /opt/pnp-baked: <key>.tar (the toolchain folder and lean/.lake only, made by our bake.sh at a
+          # main commit, sparse, with no outside file) and <key>.manifest (prepare-base's own manifest command, run at bake
+          # time). The manifest is never read from the tar: a tar that holds its path is refused. It is used ONLY on an
+          # ephemeral one-job machine, so no earlier job ever ran there and only the image wrote /opt/pnp-baked. This account
+          # HAS sudo and could write it; what protects it is the order of steps: no outside code has run when this step runs
+          # (the locked account compiles only later, without network or sudo), and no earlier step of this job touches it.
+          # The folder and both files must be
+          # plain (no link), root's, and writable by no group or other. The tar is listed first and refused whole on an
+          # absolute name, an empty, . or .. component, a name outside the two folders, a name twice, a mode with group or
+          # other write or a set-id bit, a path through a link, a symlink whose target leaves its folder or passes through
+          # another link, or a hard link to anything but an earlier plain file. Only then is it extracted, as this account,
+          # into exactly those two folders, the manifest is copied beside them, and the verify below judges it as it judges
+          # a hit. Anything else: the bake is ignored and today's cold steps run, never a FAULT. Hosted runners have no
+          # /opt/pnp-baked, so nothing changes there. The snapshot below still shows nothing else under W was written.
+          # BAKED BASE BEGIN (tests/baked-base.test.sh runs it)
+          bk=/opt/pnp-baked; bu=0; baked=no
+          bake() {
+            local tb="$bk/$KEY.tar" mb="$bk/$KEY.manifest" e1="${W#/}/elan" e2="${W#/}/base/lean/.lake" p s t0
+            t0=$(date +%s)
+            [[ "$KEY" =~ ^pnp-base-v1-[0-9a-f]{64}$ ]] || { echo "baked base: the key is malformed; ignored"; return 1; }
+            for p in "$bk" "$tb" "$mb"; do
+              [ ! -L "$p" ] && [ -e "$p" ] || { echo "baked base: $p is missing or a link; ignored"; return 1; }
+              s=$(stat -c '%u %a' -- "$p") || s=
+              [[ "$s" =~ ^$bu\ [0-7]{3,4}$ ]] && [ $(( 8#${s#* } & 8#022 )) = 0 ] \
+                || { echo "baked base: $p is not root's or is writable by group or others ($s); ignored"; return 1; }
+            done
+            [ -d "$bk" ] && [ -f "$tb" ] && [ -f "$mb" ] || { echo "baked base: not a folder and two plain files; ignored"; return 1; }
+            echo "baked base: key $KEY"
+            ( cd "$bk" && sha256sum -- "$KEY.tar" "$KEY.manifest" ) | sed 's/^/baked base: sha256 /'
+            LC_ALL=C tar -tv -P --numeric-owner --quoting-style=c -f "$tb" > "$RUNNER_TEMP/baked.list" 2> "$RUNNER_TEMP/baked.err" \
+              && [ ! -s "$RUNNER_TEMP/baked.err" ] || { echo "baked base: the tar could not be listed cleanly; ignored"; return 1; }
+            awk -v e1="$e1" -v e2="$e2" -v man="${W#/}/pnp-base.manifest" '
+              function bad(w) { print "baked base: refused, " w ": " substr(n, 1, 200); x = 1; exit 1 }
+              function inside(q) { return q == e1 || q == e2 || index(q, e1 "/") == 1 || index(q, e2 "/") == 1 }
+              function clean(q,   k, c, a) { k = split(q, a, "/"); for (c = 1; c <= k; c++) if (a[c] == "" || a[c] == "." || a[c] == "..") return 0; return 1 }
+              function join(d,   c, r) { r = ""; for (c = 1; c <= d; c++) r = (c == 1 ? "" : r "/") st[c]; return r }
+              { n = ""; if (index($0, "\\")) bad("an escaped name (a quote, a backslash, a control or non-ASCII byte)")
+                k = split($0, f, "\""); n = f[2]; t = substr(f[1], 1, 1)
+                if (!((k == 3 && f[3] == "") || (k == 5 && f[5] == "" && (f[3] == " -> " || f[3] == " link to ")))) bad("a line that is not a plain listing")
+                if (f[1] !~ /^[-dlh][-r][-w][-x][-r][-w][-x][-r][-w][-x] [0-9]+\/[0-9]+ +[0-9]+ [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9](:[0-9][0-9])? $/) bad("a type, mode or field that is not allowed")
+                if (t != "l" && (substr(f[1], 6, 1) == "w" || substr(f[1], 9, 1) == "w")) bad("a mode with group or other write")
+                if (t == "d") sub(/\/$/, "", n)
+                if (substr(n, 1, 1) == "/") bad("an absolute name")
+                if (!clean(n)) bad("an empty, . or .. component")
+                if (n == man) bad("the manifest is inside the tar")
+                if (!inside(n)) bad("a name outside the two folders")
+                if (n in seen) bad("a name twice")
+                if ((t == "l" || t == "h") != (k == 5)) bad("a link without a target, or a target on a non-link")
+                if (t == "h" && (!(f[4] in seen) || seen[f[4]] != "-")) bad("a hard link whose target is not an earlier plain file")
+                seen[n] = t; ord[++m] = n; if (t == "l") tgt[n] = f[4] }
+              END { if (x) exit 1
+                n = ""; if (!(e1 in seen) || !(e2 in seen) || seen[e1] != "d" || seen[e2] != "d") bad("the two folders are not both in the tar")
+                for (i = 1; i <= m; i++) { n = ord[i]
+                  q = n; while ((j = match(q, /\/[^\/]*$/)) > 0) { q = substr(q, 1, j - 1); if ((q in seen) && (seen[q] == "l" || seen[q] == "h")) bad("a path through a link") }
+                  if (seen[n] != "l") continue
+                  v = tgt[n]; if (v == "" || substr(v, 1, 1) == "/") bad("a symlink with an absolute or empty target")
+                  r = (n == e1 || index(n, e1 "/") == 1) ? e1 : e2
+                  k = split(n, a, "/"); d = 0; for (c = 1; c < k; c++) st[++d] = a[c]
+                  k2 = split(v, b, "/")
+                  for (c = 1; c <= k2; c++) { if (b[c] == "" || b[c] == ".") continue
+                    if (b[c] == "..") { if (d == 0) bad("a symlink whose target leaves its folder"); d-- } else st[++d] = b[c]
+                    cur = join(d); if (c < k2 && (cur in seen) && seen[cur] == "l") bad("a symlink whose target passes through another link") }
+                  cur = join(d); if (!(cur == r || index(cur, r "/") == 1)) bad("a symlink whose target leaves its folder") } }
+            ' "$RUNNER_TEMP/baked.list" || { echo "baked base: the tar was refused before anything was extracted; ignored"; return 1; }
+            rm -rf "$W/elan" "$W/base/lean/.lake" "$W/pnp-base.manifest"
+            LC_ALL=C tar -x -f "$tb" -C / --no-same-owner -p -k -- "$e1" "$e2" || { echo "baked base: the extraction failed; ignored"; return 1; }
+            cp -- "$mb" "$W/pnp-base.manifest" || { echo "baked base: the manifest could not be copied; ignored"; return 1; }
+            echo "baked base: in place in $(( $(date +%s) - t0 )) s; the verify below judges it as a hit"
+          }
+          if [ "$HIT" != true ] && { [ -e "$bk" ] || [ -L "$bk" ]; }; then
+            if bake; then baked=yes; HIT=true; else rm -rf "$W/elan" "$W/base/lean/.lake" "$W/pnp-base.manifest"; fi
+          fi
+          # BAKED BASE END
           "$ref/node" "$ref/base-verify.mjs" snapshot "$RUNNER_TEMP/w-after.list" "$W" "$W/elan" "$W/base/lean/.lake" "$W/pnp-base.manifest"
           cmp -s "$ref/w-before.list" "$RUNNER_TEMP/w-after.list" \
             || { echo "FAULT: the restore changed files outside the prepared base's folders; nothing was judged"; exit 1; }
@@ -347,6 +424,7 @@ jobs:
           fi
           if [ "$ok" = yes ]; then rm -f "$W/pnp-base.manifest"; else rm -rf "$W/elan" "$W/base/lean/.lake" "$W/pnp-base.manifest"; fi
           echo "prepared base used: $ok (this step took $(( $(date +%s) - t0 )) s)"
+          [ "$baked" = yes ] && [ "$ok" = yes ] && echo "baked base used: yes" || echo "baked base used: no"
           echo "ok=$ok" >> "$GITHUB_OUTPUT"
 
       - name: Install the pinned Lean toolchain
