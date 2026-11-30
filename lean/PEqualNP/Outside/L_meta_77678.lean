@@ -1,0 +1,11 @@
+import Mathlib
+import PEqualNP.Defs
+
+theorem PEqualNP.Outside.L_meta_77678 : ∃ C : PEqualNP.CircuitLowerBounds.Circuit, PEqualNP.MetaComplexity.Monotone2 C ∧ PEqualNP.MetaComplexity.NestedCover.ReadsBack 8 C ∧ C.size ≤ 24 ∧ ∀ x : Fin 8 → Bool, C.eval (List.ofFn x) = decide (4 ≤ (List.ofFn x).count true) := by
+  refine ⟨({ gates := [{ op := PEqualNP.CircuitLowerBounds.GateOp.and, inputs := [4, 6] }, { op := PEqualNP.CircuitLowerBounds.GateOp.and, inputs := [7, 2] }, { op := PEqualNP.CircuitLowerBounds.GateOp.and, inputs := [1, 3] }, { op := PEqualNP.CircuitLowerBounds.GateOp.or, inputs := [8, 10] }, { op := PEqualNP.CircuitLowerBounds.GateOp.or, inputs := [2, 7] }, { op := PEqualNP.CircuitLowerBounds.GateOp.and, inputs := [0, 11] }, { op := PEqualNP.CircuitLowerBounds.GateOp.or, inputs := [13, 9] }, { op := PEqualNP.CircuitLowerBounds.GateOp.and, inputs := [5, 14] }, { op := PEqualNP.CircuitLowerBounds.GateOp.or, inputs := [3, 1] }, { op := PEqualNP.CircuitLowerBounds.GateOp.or, inputs := [10, 0] }, { op := PEqualNP.CircuitLowerBounds.GateOp.or, inputs := [6, 4] }, { op := PEqualNP.CircuitLowerBounds.GateOp.or, inputs := [14, 5] }, { op := PEqualNP.CircuitLowerBounds.GateOp.and, inputs := [19, 17] }, { op := PEqualNP.CircuitLowerBounds.GateOp.or, inputs := [17, 19] }, { op := PEqualNP.CircuitLowerBounds.GateOp.or, inputs := [8, 20] }, { op := PEqualNP.CircuitLowerBounds.GateOp.and, inputs := [21, 18] }, { op := PEqualNP.CircuitLowerBounds.GateOp.and, inputs := [23, 16] }, { op := PEqualNP.CircuitLowerBounds.GateOp.or, inputs := [15, 24] }, { op := PEqualNP.CircuitLowerBounds.GateOp.or, inputs := [25, 22] }, { op := PEqualNP.CircuitLowerBounds.GateOp.and, inputs := [25, 22] }, { op := PEqualNP.CircuitLowerBounds.GateOp.or, inputs := [23, 16] }, { op := PEqualNP.CircuitLowerBounds.GateOp.and, inputs := [12, 28] }, { op := PEqualNP.CircuitLowerBounds.GateOp.and, inputs := [26, 29] }, { op := PEqualNP.CircuitLowerBounds.GateOp.or, inputs := [30, 27] }], output := 31 } : PEqualNP.CircuitLowerBounds.Circuit), ?_, by decide, by decide, ?_⟩
+  · intro g hg
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hg
+    rcases hg with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp
+  · intro x
+    revert x
+    decide +kernel
