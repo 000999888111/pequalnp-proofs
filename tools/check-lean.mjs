@@ -44,7 +44,7 @@
 // inside an isolated environment.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, rmdirSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, rmdirSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -100,18 +100,59 @@ const module = rel.slice(0, -'.lean'.length).split(sep).join('.');
 
 // The judged tree builds with the configuration its commit holds, and no other.
 const TREE = dirname(LEAN_DIR);
+const GIT_TIMEOUT_MS = 60000;
+// ---- configFault: BEGIN. The suite (check-lean-config.test.mjs) reads this block as text and runs it with
+// spawnSync, lstatSync, join, TREE, LEAN_DIR and GIT_TIMEOUT_MS; it uses nothing else of this file.
+// The check reads HEAD and the three files themselves, never git's index: an index whose stat data is stale (the
+// workflow's chmod -R of the whole tree changes every ctime) made `git diff` refresh it, past the timeout, and a
+// timed-out call was reported as a changed configuration (30 Nov, about 109 runs).
+// configFault() is null, or { silent: true, msg } when git did not answer (nothing is known of the files), or
+// { silent: false, msg } when the files are not the committed ones. Both are faults; neither is ever a pass.
 const CONFIG = ['lean/lakefile.toml', 'lean/lake-manifest.json', 'lean/lean-toolchain'];
-const git = (args) => spawnSync('git', ['-C', TREE, ...args], { encoding: 'utf8', timeout: 60000 });
-const configFault = () => {
-  if (existsSync(join(LEAN_DIR, 'lakefile.lean'))) return 'lean/lakefile.lean exists; the project is configured by lean/lakefile.toml alone';
-  const tracked = git(['ls-files', '--error-unmatch', '--', ...CONFIG]);
-  if (tracked.error || tracked.status !== 0) return `not every one of ${CONFIG.join(', ')} is a committed file of this tree`;
-  const same = git(['diff', '--quiet', 'HEAD', '--', ...CONFIG]);
-  if (same.error || same.status !== 0) return `${CONFIG.join(', ')} are not what this tree's commit holds`;
+const git = (args) => spawnSync('git', ['-C', TREE, '--literal-pathspecs', ...args], { encoding: 'utf8', timeout: GIT_TIMEOUT_MS });
+const gitSilence = (r) => {
+  if (r.error?.code === 'ETIMEDOUT') return `git did not answer within ${GIT_TIMEOUT_MS / 1000} s while reading the build configuration`;
+  if (r.error) return `git could not run while reading the build configuration (${r.error.code ?? r.error.message})`;
+  if (r.status === null) return `git was stopped (${r.signal}) while reading the build configuration`;
   return null;
 };
+const configFault = () => {
+  // Any entry named lakefile.lean, a dangling link included.
+  let extra = null; try { extra = lstatSync(join(LEAN_DIR, 'lakefile.lean')); } catch (e) { if (e.code !== 'ENOENT') extra = e; }
+  if (extra) return { silent: false, msg: 'lean/lakefile.lean exists; the project is configured by lean/lakefile.toml alone' };
+  // What HEAD holds: one regular-file entry (100644 or 100755) per path, read from the commit's trees.
+  const listed = git(['ls-tree', '-z', 'HEAD', '--', ...CONFIG]);
+  const s1 = gitSilence(listed); if (s1) return { silent: true, msg: s1 };
+  if (listed.status !== 0) return { silent: false, msg: `this tree's commit (HEAD) could not be read` };
+  const head = new Map();
+  for (const rec of listed.stdout.split('\0').filter(Boolean)) {
+    const m = /^(\d{6}) (\w+) ([0-9a-f]{40,64})\t(.*)$/s.exec(rec);
+    if (!m) return { silent: false, msg: `this tree's commit (HEAD) could not be read` };
+    head.set(m[4], { mode: m[1], type: m[2], oid: m[3] });
+  }
+  for (const f of CONFIG) {
+    const h = head.get(f);
+    if (!h || h.type !== 'blob' || (h.mode !== '100644' && h.mode !== '100755')) return { silent: false, msg: `not every one of ${CONFIG.join(', ')} is a committed file of this tree (${f})` };
+    let st; try { st = lstatSync(join(TREE, f)); } catch { return { silent: false, msg: `${f} is missing` }; }
+    if (!st.isFile()) return { silent: false, msg: `${f} is not a regular file` };
+    // Stricter than git's own test (owner bit only): a 100644 file has no execute bit at all.
+    if (h.mode === '100755' ? (st.mode & 0o100) === 0 : (st.mode & 0o111) !== 0) return { silent: false, msg: `the execute bit of ${f} is not what this tree's commit holds` };
+  }
+  // The bytes, both as they are on disk (no filter) and as git would clean them (the file's attributes): each must be
+  // the committed blob. Where the two disagree, the file is refused (the stricter answer).
+  for (const filters of [['--no-filters'], []]) {
+    const hashed = git(['hash-object', ...filters, '--', ...CONFIG]);
+    const s2 = gitSilence(hashed); if (s2) return { silent: true, msg: s2 };
+    const got = hashed.status === 0 ? hashed.stdout.split('\n').filter(Boolean) : [];
+    if (got.length !== CONFIG.length || CONFIG.some((f, i) => got[i] !== head.get(f).oid)) return { silent: false, msg: `${CONFIG.join(', ')} are not what this tree's commit holds` };
+  }
+  return null;
+};
+const configFaultText = (c) => (c.silent ? `${c.msg}; nothing was judged`
+  : `the build configuration of the judged tree (${TREE}) is not the committed one: ${c.msg}. Restore it, then run again.`);
+// ---- configFault: END
 const configNow = configFault();
-if (configNow) fault(`the build configuration of the judged tree (${TREE}) is not the committed one: ${configNow}. Restore it, then run again.`);
+if (configNow) fault(configFaultText(configNow));
 
 // The pinned library must already be there, prebuilt. The checker never compiles it.
 if (!existsSync(join(LEAN_DIR, '.lake', 'packages', 'mathlib', '.lake', 'build', 'lib', 'lean', 'Mathlib.olean'))) {
@@ -189,7 +230,8 @@ if (build.status !== 0) {
 const fixedFault = () => {
   if (sha256(readFileSync(VERIFIER)) !== verifierHash) return 'the verifier binary changed while the judged files were built';
   const c = configFault();
-  return c ? `the build configuration of the judged tree changed while the checker ran: ${c}` : null;
+  if (!c) return null;
+  return c.silent ? c.msg : `the build configuration of the judged tree changed while the checker ran: ${c.msg}`;
 };
 const moved = fixedFault();
 if (moved) fault(`${moved}. Nothing was judged.`);
