@@ -1,0 +1,1209 @@
+import PEqualNP.Defs
+import PEqualNP.Library.LRAT.LinkN2
+
+namespace PEqualNP.Outside.V_meta_95025__k8.Helpers
+
+open PEqualNP.CircuitLowerBounds PEqualNP.MetaComplexity PEqualNP.Library.LRAT
+  PEqualNP.Library.LRAT.LinkN
+
+def f_0 (x : Fin 7 → Bool) : Bool := (6672207239338882879798736912314078519 : ℕ).testBit (tableIndex x)
+def f_1 (x : Fin 6 → Bool) : Bool := (375792420232041783 : ℕ).testBit (tableIndex x)
+def f_2 (x : Fin 5 → Bool) : Bool := (87495991 : ℕ).testBit (tableIndex x)
+def f_3 (x : Fin 4 → Bool) : Bool := (5431 : ℕ).testBit (tableIndex x)
+
+def witness : Circuit := ⟨[⟨.or, [3, 4]⟩, ⟨.and, [5, 6]⟩, ⟨.or, [0, 8]⟩, ⟨.and, [7, 9]⟩, ⟨.or, [0, 2]⟩, ⟨.or, [1, 10]⟩, ⟨.and, [11, 12]⟩, ⟨.not, [13]⟩], 14⟩
+
+def okOp (g : Gate) : Bool :=
+  match g.op with
+  | .and | .or | .not => true
+  | _ => false
+
+theorem okOpSound (g : Gate) (ok : okOp g = true) : g.op = .and ∨ g.op = .or ∨ g.op = .not := by
+  cases h : g.op <;> simp [okOp, h] at ok ⊢
+
+theorem witnessFit : FanInTwo witness := by
+  have legal : witness.gates.all (fun g => okOp g && decide (g.inputs.length ≤ 2)) = true := by
+    decide +kernel
+  intro g hg
+  have passed := List.all_eq_true.mp legal g hg
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at passed
+  exact ⟨by simpa only [Set.mem_insert_iff, Set.mem_singleton_iff] using okOpSound g passed.1, passed.2⟩
+
+theorem upperHalf : HasCircuitSize 7 f_0 8 :=
+  ⟨witness, witnessFit, by decide, by decide +kernel⟩
+
+abbrev WVal := Bool ⊕ ℕ
+
+def evalWVal (w : List Bool) : WVal → Bool
+  | .inl b => b
+  | .inr idx => w.getD idx false
+
+def extractWires : List WVal → List ℕ
+  | [] => []
+  | .inr idx :: rest => idx :: extractWires rest
+  | .inl _ :: rest => extractWires rest
+
+def hasConst (b : Bool) : List WVal → Bool
+  | [] => false
+  | .inl c :: rest => (c == b) || hasConst b rest
+  | .inr _ :: rest => hasConst b rest
+
+def usedInputs (g : Gate) : List ℕ :=
+  match g.op with
+  | .not => g.inputs.take 1
+  | _ => g.inputs
+
+def stepGate (n : ℕ) (acc : List Gate × List WVal) (g : Gate) : List Gate × List WVal :=
+  let gs' := acc.1
+  let m := acc.2
+  let vs := g.inputs.map (fun u => m.getD u (.inl false))
+  match g.op with
+  | .not =>
+    match vs.headD (.inl false) with
+    | .inl b => (gs', m ++ [.inl (!b)])
+    | .inr idx => (gs' ++ [⟨.not, [idx]⟩], m ++ [.inr (n + gs'.length)])
+  | .and =>
+    if hasConst false vs then (gs', m ++ [.inl false])
+    else
+      match extractWires vs with
+      | [] => (gs', m ++ [.inl true])
+      | [idx] => (gs', m ++ [.inr idx])
+      | ws => (gs' ++ [⟨.and, ws⟩], m ++ [.inr (n + gs'.length)])
+  | .or =>
+    if hasConst true vs then (gs', m ++ [.inl true])
+    else
+      match extractWires vs with
+      | [] => (gs', m ++ [.inl false])
+      | [idx] => (gs', m ++ [.inr idx])
+      | ws => (gs' ++ [⟨.or, ws⟩], m ++ [.inr (n + gs'.length)])
+  | _ => (gs', m ++ [.inl false])
+
+def initMap (n i : ℕ) (c : Bool) : List WVal :=
+  (List.range (n + 1)).map fun k =>
+    if k == i then .inl c else if k < i then .inr k else .inr (k - 1)
+
+def insertBit {n : ℕ} (i : Fin (n + 1)) (c : Bool) (x : Fin n → Bool) : Fin (n + 1) → Bool :=
+  fun k =>
+    if h1 : k.val = i.val then c
+    else if h2 : k.val < i.val then x ⟨k.val, by omega⟩
+    else x ⟨k.val - 1, by omega⟩
+
+theorem extractWires_length_le (vs : List WVal) : (extractWires vs).length ≤ vs.length := by
+  induction vs with
+  | nil => simp [extractWires]
+  | cons v rest ih =>
+    cases v <;> simp only [extractWires, List.length_cons] <;> omega
+
+theorem extractWires_mem {vs : List WVal} {a : ℕ} (h : a ∈ extractWires vs) :
+    .inr a ∈ vs := by
+  induction vs with
+  | nil => simp [extractWires] at h
+  | cons v r ih =>
+    cases v with
+    | inl _ => simp only [extractWires] at h; exact List.mem_cons_of_mem _ (ih h)
+    | inr idx =>
+      simp only [extractWires, List.mem_cons] at h
+      rcases h with rfl | hr
+      · exact List.mem_cons_self
+      · exact List.mem_cons_of_mem _ (ih hr)
+
+theorem extractWires_length_lt_of_const {vs : List WVal} {b : Bool} (hmem : .inl b ∈ vs) :
+    (extractWires vs).length < vs.length := by
+  induction vs with
+  | nil => simp at hmem
+  | cons v r ih =>
+    rcases List.mem_cons.1 hmem with rfl | hr
+    · simp only [extractWires, List.length_cons]
+      have := extractWires_length_le r; omega
+    · cases v <;> simp only [extractWires, List.length_cons] <;> have := ih hr <;> omega
+
+theorem hasConst_false_and (w : List Bool) (vs : List WVal) :
+    hasConst false vs = true → (vs.map (evalWVal w)).all id = false := by
+  induction vs with
+  | nil => intro h; simp [hasConst] at h
+  | cons v rest ih =>
+    cases v with
+    | inl b =>
+      cases b with
+      | false => intro _; simp [evalWVal]
+      | true =>
+        intro h
+        simp only [hasConst] at h
+        simp only [List.map_cons, List.all_cons, evalWVal, id_eq, Bool.true_and]
+        exact ih h
+    | inr idx =>
+      intro h
+      simp only [hasConst] at h
+      simp only [List.map_cons, List.all_cons, id_eq, ih h, Bool.and_false]
+
+theorem extractWires_and (w : List Bool) (vs : List WVal) :
+    hasConst false vs = false →
+    (vs.map (evalWVal w)).all id = ((extractWires vs).map fun idx => w.getD idx false).all id := by
+  induction vs with
+  | nil => intro _; rfl
+  | cons v rest ih =>
+    cases v with
+    | inl b =>
+      cases b with
+      | false => intro h; simp [hasConst] at h
+      | true =>
+        intro h
+        simp only [hasConst] at h
+        simp only [List.map_cons, List.all_cons, evalWVal, id_eq, Bool.true_and, extractWires]
+        exact ih h
+    | inr idx =>
+      intro h
+      simp only [hasConst] at h
+      simp only [List.map_cons, List.all_cons, evalWVal, id_eq, extractWires, ih h]
+
+theorem hasConst_true_or (w : List Bool) (vs : List WVal) :
+    hasConst true vs = true → (vs.map (evalWVal w)).any id = true := by
+  induction vs with
+  | nil => intro h; simp [hasConst] at h
+  | cons v rest ih =>
+    cases v with
+    | inl b =>
+      cases b with
+      | true => intro _; simp [evalWVal]
+      | false =>
+        intro h
+        simp only [hasConst] at h
+        simp only [List.map_cons, List.any_cons, evalWVal, id_eq, Bool.false_or]
+        exact ih h
+    | inr idx =>
+      intro h
+      simp only [hasConst] at h
+      simp only [List.map_cons, List.any_cons, id_eq, ih h, Bool.or_true]
+
+theorem extractWires_or (w : List Bool) (vs : List WVal) :
+    hasConst true vs = false →
+    (vs.map (evalWVal w)).any id = ((extractWires vs).map fun idx => w.getD idx false).any id := by
+  induction vs with
+  | nil => intro _; rfl
+  | cons v rest ih =>
+    cases v with
+    | inl b =>
+      cases b with
+      | true => intro h; simp [hasConst] at h
+      | false =>
+        intro h
+        simp only [hasConst] at h
+        simp only [List.map_cons, List.any_cons, evalWVal, id_eq, Bool.false_or, extractWires]
+        exact ih h
+    | inr idx =>
+      intro h
+      simp only [hasConst] at h
+      simp only [List.map_cons, List.any_cons, evalWVal, id_eq, extractWires, ih h]
+
+theorem list_getD_append_right {α : Type} (l : List α) (a d : α) (k : ℕ) :
+    (l ++ [a]).getD k d = if k < l.length then l.getD k d else if k = l.length then a else d := by
+  simp only [List.getD_eq_getElem?_getD, List.getElem?_append]
+  split_ifs with h1 h2
+  · rfl
+  · subst h2; simp
+  · have hge : 1 ≤ k - l.length := by omega
+    rw [List.getElem?_eq_none (by simp; omega)]
+    rfl
+
+theorem getD_of_lt_append {α : Type} (l : List α) (a d : α) (k : ℕ) (hk : k < l.length) :
+    (l ++ [a]).getD k d = l.getD k d := by
+  rw [list_getD_append_right]
+  simp [hk]
+
+theorem evalWVal_append (w : List Bool) (b : Bool) (v : WVal)
+    (h : match v with | .inl _ => True | .inr idx => idx < w.length) :
+    evalWVal (w ++ [b]) v = evalWVal w v := by
+  cases v with
+  | inl c => rfl
+  | inr idx => exact getD_of_lt_append w b false idx h
+
+def ValidMap (bound : ℕ) (m : List WVal) : Prop :=
+  ∀ v ∈ m, match v with | .inl _ => True | .inr idx => idx < bound
+
+def ValidGateOp (g : Gate) : Prop :=
+  g.op ∈ ({GateOp.and, GateOp.or, GateOp.not} : Set GateOp) ∧ g.inputs.length ≤ 2
+
+def SimInv (n : ℕ) (x : List Bool) (w : List Bool) (gs' : List Gate) (m : List WVal) : Prop :=
+  (∀ g' ∈ gs', ValidGateOp g') ∧
+  w.length = m.length ∧
+  ValidMap (n + gs'.length) m ∧
+  (∀ k, w.getD k false = evalWVal (Circuit.wires ⟨gs', 0⟩ x) (m.getD k (.inl false)))
+
+theorem wires_length (gs : List Gate) (x : List Bool) :
+    (Circuit.wires ⟨gs, 0⟩ x).length = x.length + gs.length := by
+  unfold Circuit.wires
+  dsimp
+  induction gs using List.reverseRecOn with
+  | nil => simp
+  | append_singleton gs g ih =>
+    rw [List.foldl_append]
+    simp only [List.foldl_cons, List.foldl_nil, List.length_append, List.length_singleton, ih]
+    omega
+
+theorem wires_append_singleton (gs : List Gate) (g : Gate) (x : List Bool) :
+    Circuit.wires ⟨gs ++ [g], 0⟩ x =
+      let w := Circuit.wires ⟨gs, 0⟩ x
+      w ++ [g.op.eval (g.inputs.map fun u => w.getD u false)] := by
+  unfold Circuit.wires
+  simp [List.foldl_append]
+
+theorem validMap_mono {b1 b2 : ℕ} {m : List WVal} (hle : b1 ≤ b2) (h : ValidMap b1 m) : ValidMap b2 m := by
+  intro v hv
+  have := h v hv
+  cases v with
+  | inl _ => trivial
+  | inr idx => omega
+
+theorem getD_mem_or_const (m : List WVal) (k : ℕ) :
+    m.getD k (.inl false) ∈ m ∨ m.getD k (.inl false) = .inl false := by
+  by_cases hk : k < m.length
+  · left
+    rw [List.getD_eq_getElem _ _ hk]
+    exact List.getElem_mem hk
+  · right
+    rw [List.getD_eq_default _ _ (by omega)]
+
+theorem evalWVal_map_inputs (w w' : List Bool) (m : List WVal) (ins : List ℕ)
+    (heq : ∀ k, w.getD k false = evalWVal w' (m.getD k (.inl false))) :
+    ins.map (fun u => w.getD u false) = (ins.map fun u => m.getD u (.inl false)).map (evalWVal w') := by
+  rw [List.map_map]
+  apply List.map_congr_left
+  intro u _
+  exact heq u
+
+theorem stepGate_len_le (n : ℕ) (acc : List Gate × List WVal) (g : Gate) :
+    (stepGate n acc g).1.length ≤ acc.1.length + 1 := by
+  unfold stepGate
+  cases g.op <;> dsimp
+  · split_ifs
+    · simp
+    · cases extractWires _ with
+      | nil => simp
+      | cons a tl => cases tl <;> simp
+  · split_ifs
+    · simp
+    · cases extractWires _ with
+      | nil => simp
+      | cons a tl => cases tl <;> simp
+  · cases List.headD _ _ <;> simp
+  · simp
+  · simp
+
+theorem foldl_stepGate_len_le (n : ℕ) (gs : List Gate) (acc : List Gate × List WVal) :
+    (gs.foldl (stepGate n) acc).1.length ≤ acc.1.length + gs.length := by
+  induction gs generalizing acc with
+  | nil => simp
+  | cons g r ih =>
+    simp only [List.foldl_cons, List.length_cons]
+    have h1 := stepGate_len_le n acc g
+    have h2 := ih (stepGate n acc g)
+    omega
+
+theorem stepGate_simInv (n : ℕ) (x : List Bool) (hx : x.length = n)
+    (w : List Bool) (gs' : List Gate) (m : List WVal) (g : Gate)
+    (hg : ValidGateOp g) (hinv : SimInv n x w gs' m) :
+    let res := stepGate n (gs', m) g
+    SimInv n x (w ++ [g.op.eval (g.inputs.map fun u => w.getD u false)]) res.1 res.2 := by
+  rcases hinv with ⟨hfan, hwlen, hvm, heq⟩
+  set w' := Circuit.wires ⟨gs', 0⟩ x
+  have hw'len : w'.length = n + gs'.length := by rw [wires_length, hx]
+  set vs := g.inputs.map (fun u => m.getD u (.inl false))
+  have hmap : g.inputs.map (fun u => w.getD u false) = vs.map (evalWVal w') :=
+    evalWVal_map_inputs w w' m g.inputs heq
+  have hvm_vs : ∀ v ∈ vs, match v with | .inl _ => True | .inr idx => idx < n + gs'.length := by
+    intro v hv
+    rcases List.mem_map.1 hv with ⟨u, _, rfl⟩
+    rcases getD_mem_or_const m u with hm | hc
+    · exact hvm _ hm
+    · rw [hc]; trivial
+  have hsame : ∀ (vnew : WVal),
+      (match vnew with | .inl _ => True | .inr idx => idx < n + gs'.length) →
+      (evalWVal w' vnew = g.op.eval (g.inputs.map fun u => w.getD u false)) →
+      SimInv n x (w ++ [g.op.eval (g.inputs.map fun u => w.getD u false)]) gs' (m ++ [vnew]) := by
+    intro vnew hvnew heval
+    refine ⟨hfan, by simp [hwlen], ?_, ?_⟩
+    · intro v hv
+      rcases List.mem_append.1 hv with hm | hs
+      · exact hvm v hm
+      · rw [List.mem_singleton.1 hs]; exact hvnew
+    · intro k
+      rw [list_getD_append_right, list_getD_append_right, hwlen]
+      split_ifs with h1 h2
+      · exact heq k
+      · exact heval.symm
+      · rfl
+  have hemit : ∀ (gnew : Gate),
+      ValidGateOp gnew →
+      (gnew.op.eval (gnew.inputs.map fun u => w'.getD u false) = g.op.eval (g.inputs.map fun u => w.getD u false)) →
+      SimInv n x (w ++ [g.op.eval (g.inputs.map fun u => w.getD u false)])
+        (gs' ++ [gnew]) (m ++ [.inr (n + gs'.length)]) := by
+    intro gnew hgnew heval
+    refine ⟨?_, by simp [hwlen], ?_, ?_⟩
+    · intro g0 hg0
+      rcases List.mem_append.1 hg0 with h0 | h0
+      · exact hfan g0 h0
+      · rw [List.mem_singleton.1 h0]; exact hgnew
+    · intro v hv
+      rcases List.mem_append.1 hv with hm | hs
+      · exact validMap_mono (by simp) hvm v hm
+      · rw [List.mem_singleton.1 hs]; simp
+    · intro k
+      rw [wires_append_singleton, list_getD_append_right, list_getD_append_right, hwlen]
+      split_ifs with h1 h2
+      · rw [heq k]
+        have hvk : match m.getD k (.inl false) with | .inl _ => True | .inr idx => idx < w'.length := by
+          rw [hw'len]
+          rcases getD_mem_or_const m k with hm | hc
+          · exact hvm _ hm
+          · rw [hc]; trivial
+        exact (evalWVal_append w' _ _ hvk).symm
+      · simp only [evalWVal]
+        rw [list_getD_append_right, hw'len]
+        have hnot : ¬ (n + gs'.length < n + gs'.length) := by omega
+        simp only [hnot, ite_false, ite_true]
+        exact heval.symm
+      · rfl
+  rcases hg with ⟨hop, hlen⟩
+  simp only [Set.mem_insert_iff, Set.mem_singleton_iff] at hop
+  rcases hop with hop | hop | hop
+  · simp only [stepGate, hop]
+    split_ifs with hcf
+    · simpa [hop] using hsame (.inl false) trivial (by rw [hop, GateOp.eval, hmap]; exact (hasConst_false_and w' vs hcf).symm)
+    · have hcf' : hasConst false vs = false := Bool.eq_false_iff.2 hcf
+      have hev := extractWires_and w' vs hcf'
+      have hwl : (extractWires vs).length ≤ 2 := by
+        have := extractWires_length_le vs
+        have : vs.length = g.inputs.length := List.length_map ..
+        omega
+      cases hws : extractWires vs with
+      | nil =>
+        simpa [hop] using hsame (.inl true) trivial (by rw [hop, GateOp.eval, hmap, hev, hws]; rfl)
+      | cons a tl =>
+        cases tl with
+        | nil =>
+          have ha : .inr a ∈ vs := extractWires_mem (by rw [hws]; exact List.mem_cons_self)
+          have hal : a < n + gs'.length := hvm_vs (.inr a) ha
+          simpa [hop] using hsame (.inr a) hal (by rw [hop, GateOp.eval, hmap, hev, hws]; simp [evalWVal])
+        | cons b tl2 =>
+          simpa [hop] using hemit ⟨.and, a :: b :: tl2⟩ ⟨by simp, by rw [← hws]; exact hwl⟩
+            (by rw [hop, GateOp.eval, GateOp.eval, hmap, hev, hws])
+  · simp only [stepGate, hop]
+    split_ifs with hct
+    · simpa [hop] using hsame (.inl true) trivial (by rw [hop, GateOp.eval, hmap]; exact (hasConst_true_or w' vs hct).symm)
+    · have hct' : hasConst true vs = false := Bool.eq_false_iff.2 hct
+      have hev := extractWires_or w' vs hct'
+      have hwl : (extractWires vs).length ≤ 2 := by
+        have := extractWires_length_le vs
+        have : vs.length = g.inputs.length := List.length_map ..
+        omega
+      cases hws : extractWires vs with
+      | nil =>
+        simpa [hop] using hsame (.inl false) trivial (by rw [hop, GateOp.eval, hmap, hev, hws]; rfl)
+      | cons a tl =>
+        cases tl with
+        | nil =>
+          have ha : .inr a ∈ vs := extractWires_mem (by rw [hws]; exact List.mem_cons_self)
+          have hal : a < n + gs'.length := hvm_vs (.inr a) ha
+          simpa [hop] using hsame (.inr a) hal (by rw [hop, GateOp.eval, hmap, hev, hws]; simp [evalWVal])
+        | cons b tl2 =>
+          simpa [hop] using hemit ⟨.or, a :: b :: tl2⟩ ⟨by simp, by rw [← hws]; exact hwl⟩
+            (by rw [hop, GateOp.eval, GateOp.eval, hmap, hev, hws])
+  · simp only [stepGate, hop]
+    cases hv : vs.headD (.inl false) with
+    | inl b =>
+      simpa [hop] using hsame (.inl (!b)) trivial (by
+        rw [hop, GateOp.eval, hmap]
+        cases hvs : vs with
+        | nil => rw [hvs] at hv; simp [List.headD] at hv; subst hv; rfl
+        | cons v r => rw [hvs] at hv; simp [List.headD] at hv; subst hv; rfl)
+    | inr idx =>
+      simpa [hop] using hemit ⟨.not, [idx]⟩ ⟨by simp, by simp⟩ (by
+        rw [hop, GateOp.eval, GateOp.eval, hmap]
+        cases hvs : vs with
+        | nil => rw [hvs] at hv; simp [List.headD] at hv
+        | cons v r => rw [hvs] at hv; simp [List.headD] at hv; subst hv; rfl)
+
+theorem stepGate_map_append (n : ℕ) (acc : List Gate × List WVal) (g : Gate) :
+    ∃ v, (stepGate n acc g).2 = acc.2 ++ [v] := by
+  unfold stepGate
+  cases g.op <;> dsimp
+  · split_ifs
+    · exact ⟨_, rfl⟩
+    · cases extractWires _ with
+      | nil => exact ⟨_, rfl⟩
+      | cons a tl => cases tl <;> exact ⟨_, rfl⟩
+  · split_ifs
+    · exact ⟨_, rfl⟩
+    · cases extractWires _ with
+      | nil => exact ⟨_, rfl⟩
+      | cons a tl => cases tl <;> exact ⟨_, rfl⟩
+  · cases List.headD _ _ <;> exact ⟨_, rfl⟩
+  · exact ⟨_, rfl⟩
+  · exact ⟨_, rfl⟩
+
+theorem stepGate_drops_of_const_in (n : ℕ) (gs' : List Gate) (m : List WVal) (g : Gate)
+    (hg : ValidGateOp g) (u : ℕ) (hu : u ∈ usedInputs g) (b : Bool) (hm : m.getD u (.inl false) = .inl b) :
+    (stepGate n (gs', m) g).1.length = gs'.length := by
+  rcases hg with ⟨hop, hlen⟩
+  simp only [Set.mem_insert_iff, Set.mem_singleton_iff] at hop
+  rcases hop with hop | hop | hop
+  · simp only [usedInputs, hop] at hu
+    have hmem : .inl b ∈ g.inputs.map (fun v => m.getD v (.inl false)) :=
+      List.mem_map.2 ⟨u, hu, hm⟩
+    have hlt := extractWires_length_lt_of_const hmem
+    have hle1 : (extractWires (g.inputs.map fun v => m.getD v (.inl false))).length ≤ 1 := by
+      have : (g.inputs.map fun v => m.getD v (.inl false)).length = g.inputs.length := List.length_map ..
+      omega
+    simp only [stepGate, hop]
+    split_ifs
+    · rfl
+    · cases hws : extractWires (g.inputs.map fun v => m.getD v (.inl false)) with
+      | nil => rfl
+      | cons a tl =>
+        cases tl with
+        | nil => rfl
+        | cons b2 tl2 => rw [hws] at hle1; simp at hle1
+  · simp only [usedInputs, hop] at hu
+    have hmem : .inl b ∈ g.inputs.map (fun v => m.getD v (.inl false)) :=
+      List.mem_map.2 ⟨u, hu, hm⟩
+    have hlt := extractWires_length_lt_of_const hmem
+    have hle1 : (extractWires (g.inputs.map fun v => m.getD v (.inl false))).length ≤ 1 := by
+      have : (g.inputs.map fun v => m.getD v (.inl false)).length = g.inputs.length := List.length_map ..
+      omega
+    simp only [stepGate, hop]
+    split_ifs
+    · rfl
+    · cases hws : extractWires (g.inputs.map fun v => m.getD v (.inl false)) with
+      | nil => rfl
+      | cons a tl =>
+        cases tl with
+        | nil => rfl
+        | cons b2 tl2 => rw [hws] at hle1; simp at hle1
+  · simp only [usedInputs, hop] at hu
+    cases hgi : g.inputs with
+    | nil => rw [hgi] at hu; simp at hu
+    | cons a tl =>
+      rw [hgi] at hu
+      simp only [List.take, List.mem_singleton] at hu
+      subst hu
+      simp only [stepGate, hop, hgi, List.map_cons, List.headD_cons, hm]
+
+theorem foldl_stepGate_inv (n : ℕ) (x : List Bool) (hx : x.length = n)
+    (gs : List Gate) (hgs : ∀ g ∈ gs, ValidGateOp g)
+    (w : List Bool) (gs' : List Gate) (m : List WVal)
+    (hinv : SimInv n x w gs' m) :
+    let res := gs.foldl (stepGate n) (gs', m)
+    let wf := gs.foldl (fun w0 g => w0 ++ [g.op.eval (g.inputs.map fun u => w0.getD u false)]) w
+    SimInv n x wf res.1 res.2 := by
+  induction gs generalizing w gs' m with
+  | nil => exact hinv
+  | cons g rest ih =>
+    have hg : ValidGateOp g := hgs g List.mem_cons_self
+    have hrest : ∀ g0 ∈ rest, ValidGateOp g0 := fun g0 h0 => hgs g0 (List.mem_cons_of_mem _ h0)
+    have h1 := stepGate_simInv n x hx w gs' m g hg hinv
+    exact ih hrest _ (stepGate n (gs', m) g).1 (stepGate n (gs', m) g).2 h1
+
+theorem foldl_stepGate_drops (n : ℕ) (gs : List Gate) (hgs : ∀ g ∈ gs, ValidGateOp g)
+    (u : ℕ) (b : Bool) (gs' : List Gate) (m : List WVal)
+    (hu : u < m.length) (hm : m.getD u (.inl false) = .inl b)
+    (hused : ∃ g ∈ gs, u ∈ usedInputs g) :
+    (gs.foldl (stepGate n) (gs', m)).1.length + 1 ≤ gs'.length + gs.length := by
+  induction gs generalizing gs' m with
+  | nil => rcases hused with ⟨g, hg, _⟩; simp at hg
+  | cons g rest ih =>
+    have hg : ValidGateOp g := hgs g List.mem_cons_self
+    have hrest : ∀ g0 ∈ rest, ValidGateOp g0 := fun g0 h0 => hgs g0 (List.mem_cons_of_mem _ h0)
+    obtain ⟨vnew, hvnew⟩ := stepGate_map_append n (gs', m) g
+    have hstep_le : (stepGate n (gs', m) g).1.length ≤ gs'.length + 1 := stepGate_len_le n (gs', m) g
+    rcases hused with ⟨g0, hg0, hu0⟩
+    rcases List.mem_cons.1 hg0 with rfl | hmem
+    · have hdrop := stepGate_drops_of_const_in n gs' m g0 hg u hu0 b hm
+      have h2 := foldl_stepGate_len_le n rest (stepGate n (gs', m) g0)
+      simp only [List.foldl_cons, List.length_cons]
+      omega
+    · have hu' : u < (stepGate n (gs', m) g).2.length := by rw [hvnew]; simp; omega
+      have hm' : (stepGate n (gs', m) g).2.getD u (.inl false) = .inl b := by
+        rw [hvnew, getD_of_lt_append _ _ _ u hu, hm]
+      have h2 := ih hrest (stepGate n (gs', m) g).1 (stepGate n (gs', m) g).2 hu' hm' ⟨g0, hmem, hu0⟩
+      simp only [Prod.mk.eta] at h2
+      simp only [List.foldl_cons, List.length_cons]
+      omega
+
+theorem wires_eq_of_unused (i : ℕ) (gs : List Gate)
+    (hunused : ∀ g ∈ gs, i ∉ usedInputs g)
+    (w1 w2 : List Bool) (hlen : w1.length = w2.length) (hi : i < w1.length)
+    (heq : ∀ k, k ≠ i → w1.getD k false = w2.getD k false) :
+    let f1 := gs.foldl (fun w g => w ++ [g.op.eval (g.inputs.map fun u => w.getD u false)]) w1
+    let f2 := gs.foldl (fun w g => w ++ [g.op.eval (g.inputs.map fun u => w.getD u false)]) w2
+    ∀ k, k ≠ i → f1.getD k false = f2.getD k false := by
+  induction gs generalizing w1 w2 with
+  | nil => exact heq
+  | cons g rest ih =>
+    have hgi : i ∉ usedInputs g := hunused g List.mem_cons_self
+    have hrest : ∀ g0 ∈ rest, i ∉ usedInputs g0 := fun g0 h0 => hunused g0 (List.mem_cons_of_mem _ h0)
+    have hgeval : g.op.eval (g.inputs.map fun u => w1.getD u false) =
+                  g.op.eval (g.inputs.map fun u => w2.getD u false) := by
+      cases hop : g.op with
+      | not =>
+        simp only [usedInputs, hop] at hgi
+        cases hgin : g.inputs with
+        | nil => rfl
+        | cons a tl =>
+          rw [hgin] at hgi
+          simp only [List.take, List.mem_singleton] at hgi
+          simp only [GateOp.eval, List.map_cons, List.headD_cons, heq a (Ne.symm hgi)]
+      | and =>
+        simp only [usedInputs, hop] at hgi
+        congr 1
+        apply List.map_congr_left
+        intro u hu
+        exact heq u (fun h => hgi (h ▸ hu))
+      | or =>
+        simp only [usedInputs, hop] at hgi
+        congr 1
+        apply List.map_congr_left
+        intro u hu
+        exact heq u (fun h => hgi (h ▸ hu))
+      | mod m =>
+        simp only [usedInputs, hop] at hgi
+        congr 1
+        apply List.map_congr_left
+        intro u hu
+        exact heq u (fun h => hgi (h ▸ hu))
+      | maj =>
+        simp only [usedInputs, hop] at hgi
+        congr 1
+        apply List.map_congr_left
+        intro u hu
+        exact heq u (fun h => hgi (h ▸ hu))
+    apply ih hrest
+    · simp [hlen]
+    · simp; omega
+    · intro k hk
+      rw [list_getD_append_right, list_getD_append_right, hlen, hgeval]
+      split_ifs with h1 h2
+      · exact heq k hk
+      · rfl
+      · rfl
+
+theorem initMap_simInv (n : ℕ) (i : Fin (n + 1)) (c : Bool) (x : Fin n → Bool) :
+    SimInv n (List.ofFn x) (List.ofFn (insertBit i c x)) [] (initMap n i.val c) := by
+  refine ⟨by simp, by simp [initMap], ?_, ?_⟩
+  · intro v hv
+    rcases List.mem_map.1 hv with ⟨k, hk, rfl⟩
+    have hkl : k < n + 1 := List.mem_range.1 hk
+    dsimp
+    split_ifs with h1 h2
+    · trivial
+    · simp; omega
+    · simp at h1; simp; omega
+  · intro k
+    have hlen_x : (List.ofFn (insertBit i c x)).length = n + 1 := List.length_ofFn
+    have hlen_m : (initMap n i.val c).length = n + 1 := by simp [initMap]
+    by_cases hk : k < n + 1
+    · rw [List.getD_eq_getElem _ _ (by omega), List.getD_eq_getElem _ _ (by omega)]
+      simp only [List.getElem_ofFn, initMap, List.getElem_map, List.getElem_range, insertBit]
+      by_cases h1 : k = i.val
+      · simp [h1, evalWVal]
+      · by_cases h2 : k < i.val
+        · simp only [h1, h2, dite_false, dite_true, beq_iff_eq, ite_false, ite_true, evalWVal, Circuit.wires, List.foldl_nil]
+          rw [List.getD_eq_getElem _ _ (by simp; omega)]
+          simp
+        · simp only [h1, h2, dite_false, beq_iff_eq, ite_false, evalWVal, Circuit.wires, List.foldl_nil]
+          rw [List.getD_eq_getElem _ _ (by simp; omega)]
+          simp
+    · rw [List.getD_eq_default _ _ (by omega), List.getD_eq_default _ _ (by omega)]
+      rfl
+
+theorem size_ge_add_one_of_restrict {n : ℕ} (f : (Fin (n + 1) → Bool) → Bool)
+    (i : Fin (n + 1)) (c : Bool)
+    (hdep : ∃ x : Fin n → Bool, f (insertBit i false x) ≠ f (insertBit i true x))
+    (hnc : ∃ x1 x2 : Fin n → Bool, f (insertBit i c x1) ≠ f (insertBit i c x2))
+    (lb : ℕ)
+    (hsub : ∀ t' : ℕ, HasCircuitSize n (fun x => f (insertBit i c x)) t' → lb ≤ t') :
+    ∀ t : ℕ, HasCircuitSize (n + 1) f t → lb + 1 ≤ t := by
+  rintro t ⟨C, hfan, hsz, hev⟩
+  have hgs : ∀ g ∈ C.gates, ValidGateOp g := hfan
+  set res := C.gates.foldl (stepGate n) ([], initMap n i.val c) with hres_def
+  have hsim : ∀ x : Fin n → Bool,
+      SimInv n (List.ofFn x) (C.wires (List.ofFn (insertBit i c x))) res.1 res.2 := by
+    intro x
+    have h := foldl_stepGate_inv n (List.ofFn x) List.length_ofFn C.gates hgs
+      (List.ofFn (insertBit i c x)) [] (initMap n i.val c) (initMap_simInv n i c x)
+    simpa [Circuit.wires, hres_def] using h
+  cases hout : res.2.getD C.output (.inl false) with
+  | inl b =>
+    rcases hnc with ⟨x1, x2, hne⟩
+    have h1 : f (insertBit i c x1) = b := by
+      rw [← hev (insertBit i c x1), Circuit.eval, (hsim x1).2.2.2 C.output, hout]; rfl
+    have h2 : f (insertBit i c x2) = b := by
+      rw [← hev (insertBit i c x2), Circuit.eval, (hsim x2).2.2.2 C.output, hout]; rfl
+    exact absurd (h1.trans h2.symm) hne
+  | inr out' =>
+    have hused : ∃ g ∈ C.gates, i.val ∈ usedInputs g := by
+      by_contra hno
+      push Not at hno
+      have hout_ne : C.output ≠ i.val := by
+        intro heq_out
+        have hmi : (initMap n i.val c).getD i.val (.inl false) = .inl c := by
+          rw [List.getD_eq_getElem _ _ (by simp [initMap]; omega)]
+          simp [initMap]
+        have hpres : ∀ (l : List Gate) (a : List Gate × List WVal),
+            i.val < a.2.length → a.2.getD i.val (.inl false) = .inl c →
+            (l.foldl (stepGate n) a).2.getD i.val (.inl false) = .inl c := by
+          intro l
+          induction l with
+          | nil => intro a _ h; exact h
+          | cons g r ih =>
+            intro a hlt hm
+            obtain ⟨v, hv⟩ := stepGate_map_append n a g
+            apply ih
+            · rw [hv]; simp; omega
+            · rw [hv, getD_of_lt_append _ _ _ i.val hlt, hm]
+        have hfin : res.2.getD i.val (.inl false) = .inl c :=
+          hpres C.gates ([], initMap n i.val c) (by simp [initMap]; omega) hmi
+        rw [← heq_out] at hfin
+        rw [hfin] at hout
+        cases hout
+      rcases hdep with ⟨x0, hne⟩
+      have h01 := wires_eq_of_unused i.val C.gates hno
+        (List.ofFn (insertBit i false x0)) (List.ofFn (insertBit i true x0))
+        (by simp) (by simp; omega) (by
+          intro k hk
+          by_cases hkn : k < n + 1
+          · rw [List.getD_eq_getElem _ _ (by simp; omega), List.getD_eq_getElem _ _ (by simp; omega)]
+            simp only [List.getElem_ofFn, insertBit, hk, dite_false]
+          · rw [List.getD_eq_default _ _ (by simp; omega), List.getD_eq_default _ _ (by simp; omega)])
+      have hsame_ev : C.eval (List.ofFn (insertBit i false x0)) = C.eval (List.ofFn (insertBit i true x0)) :=
+        h01 C.output hout_ne
+      rw [hev, hev] at hsame_ev
+      exact hne hsame_ev
+    have hmi : (initMap n i.val c).getD i.val (.inl false) = .inl c := by
+      rw [List.getD_eq_getElem _ _ (by simp [initMap]; omega)]
+      simp [initMap]
+    have hdrop : res.1.length + 1 ≤ C.gates.length := by
+      have h := foldl_stepGate_drops n C.gates hgs i.val c [] (initMap n i.val c)
+        (by simp [initMap]; omega) hmi hused
+      simpa [hres_def] using h
+    have hC' : HasCircuitSize n (fun x => f (insertBit i c x)) res.1.length := by
+      refine ⟨⟨res.1, out'⟩, (hsim (fun _ => false)).1, le_refl _, ?_⟩
+      intro x
+      dsimp only
+      rw [← hev (insertBit i c x)]
+      unfold Circuit.eval
+      rw [(hsim x).2.2.2 C.output, hout]
+      rfl
+    have hlb := hsub res.1.length hC'
+    have hsz' : C.gates.length ≤ t := hsz
+    omega
+
+
+
+theorem hasConst_of_mem {b : Bool} {vs : List WVal} (h : .inl b ∈ vs) : hasConst b vs = true := by
+  induction vs with
+  | nil => simp at h
+  | cons v r ih =>
+    rcases List.mem_cons.1 h with rfl | hr
+    · simp [hasConst]
+    · cases v <;> simp [hasConst, ih hr]
+
+theorem foldl_stepGate_map_len (n : ℕ) (gs : List Gate) (a : List Gate × List WVal) :
+    (gs.foldl (stepGate n) a).2.length = a.2.length + gs.length := by
+  induction gs generalizing a with
+  | nil => simp
+  | cons g r ih =>
+    obtain ⟨v, hv⟩ := stepGate_map_append n a g
+    rw [List.foldl_cons, ih, hv, List.length_append, List.length_singleton, List.length_cons]
+    omega
+
+theorem foldl_stepGate_preserves_const (n : ℕ) (gs : List Gate) (a : List Gate × List WVal)
+    (u : ℕ) (b : Bool) (hlt : u < a.2.length) (hm : a.2.getD u (.inl false) = .inl b) :
+    (gs.foldl (stepGate n) a).2.getD u (.inl false) = .inl b := by
+  induction gs generalizing a with
+  | nil => exact hm
+  | cons g r ih =>
+    obtain ⟨v, hv⟩ := stepGate_map_append n a g
+    apply ih
+    · rw [hv]; simp; omega
+    · rw [hv, getD_of_lt_append _ _ _ u hlt, hm]
+
+theorem stepGate_const_out (n : ℕ) (gs' : List Gate) (m : List WVal) (g : Gate)
+    (hg : ValidGateOp g) (u : ℕ) (hu : u ∈ usedInputs g) (c : Bool)
+    (hm : m.getD u (.inl false) = .inl c)
+    (hc : (g.op = .and → c = false) ∧ (g.op = .or → c = true)) :
+    ∃ b1 : Bool, (stepGate n (gs', m) g).1 = gs' ∧ (stepGate n (gs', m) g).2 = m ++ [.inl b1] := by
+  rcases hg with ⟨hop, _⟩
+  simp only [Set.mem_insert_iff, Set.mem_singleton_iff] at hop
+  rcases hop with hop | hop | hop
+  · have hcf : c = false := hc.1 hop
+    subst hcf
+    simp only [usedInputs, hop] at hu
+    have hmem : .inl false ∈ g.inputs.map (fun v => m.getD v (.inl false)) :=
+      List.mem_map.2 ⟨u, hu, hm⟩
+    have hhc : hasConst false (g.inputs.map fun v => m.getD v (.inl false)) = true :=
+      hasConst_of_mem hmem
+    exact ⟨false, by simp only [stepGate, hop, hhc, ↓reduceIte], by simp only [stepGate, hop, hhc, ↓reduceIte]⟩
+  · have hct : c = true := hc.2 hop
+    subst hct
+    simp only [usedInputs, hop] at hu
+    have hmem : .inl true ∈ g.inputs.map (fun v => m.getD v (.inl false)) :=
+      List.mem_map.2 ⟨u, hu, hm⟩
+    have hhc : hasConst true (g.inputs.map fun v => m.getD v (.inl false)) = true :=
+      hasConst_of_mem hmem
+    exact ⟨true, by simp only [stepGate, hop, hhc, ↓reduceIte], by simp only [stepGate, hop, hhc, ↓reduceIte]⟩
+  · simp only [usedInputs, hop] at hu
+    cases hgi : g.inputs with
+    | nil => rw [hgi] at hu; simp at hu
+    | cons a tl =>
+      rw [hgi] at hu
+      simp only [List.take, List.mem_singleton] at hu
+      subst hu
+      exact ⟨!c, by simp only [stepGate, hop, hgi, List.map_cons, List.headD_cons, hm], by simp only [stepGate, hop, hgi, List.map_cons, List.headD_cons, hm]⟩
+
+theorem list_split_first_used (u : ℕ) (gs : List Gate) (h : ∃ g ∈ gs, u ∈ usedInputs g) :
+    ∃ pre g post, gs = pre ++ g :: post ∧ (∀ g0 ∈ pre, u ∉ usedInputs g0) ∧ u ∈ usedInputs g := by
+  induction gs with
+  | nil => rcases h with ⟨g, hg, _⟩; simp at hg
+  | cons g rest ih =>
+    by_cases hgu : u ∈ usedInputs g
+    · exact ⟨[], g, rest, rfl, by simp, hgu⟩
+    · have hrest : ∃ g0 ∈ rest, u ∈ usedInputs g0 := by
+        rcases h with ⟨g0, hg0, hu0⟩
+        rcases List.mem_cons.1 hg0 with rfl | hr
+        · exact absurd hu0 hgu
+        · exact ⟨g0, hr, hu0⟩
+      obtain ⟨pre, g1, post, hsplit, hpre, hg1⟩ := ih hrest
+      refine ⟨g :: pre, g1, post, by simp [hsplit], ?_, hg1⟩
+      intro g0 hg0
+      rcases List.mem_cons.1 hg0 with rfl | hr
+      · exact hgu
+      · exact hpre g0 hr
+
+theorem wires_eq_of_unused2 (u1 u2 : ℕ) (gs : List Gate)
+    (hunused : ∀ g ∈ gs, u1 ∉ usedInputs g ∧ u2 ∉ usedInputs g)
+    (w1 w2 : List Bool) (hlen : w1.length = w2.length)
+    (heq : ∀ k, k ≠ u1 → k ≠ u2 → w1.getD k false = w2.getD k false) :
+    let f1 := gs.foldl (fun w g => w ++ [g.op.eval (g.inputs.map fun u => w.getD u false)]) w1
+    let f2 := gs.foldl (fun w g => w ++ [g.op.eval (g.inputs.map fun u => w.getD u false)]) w2
+    ∀ k, k ≠ u1 → k ≠ u2 → f1.getD k false = f2.getD k false := by
+  induction gs generalizing w1 w2 with
+  | nil => exact heq
+  | cons g rest ih =>
+    have hgi := hunused g List.mem_cons_self
+    have hrest : ∀ g0 ∈ rest, u1 ∉ usedInputs g0 ∧ u2 ∉ usedInputs g0 :=
+      fun g0 h0 => hunused g0 (List.mem_cons_of_mem _ h0)
+    have hgeval : g.op.eval (g.inputs.map fun u => w1.getD u false) =
+                  g.op.eval (g.inputs.map fun u => w2.getD u false) := by
+      cases hop : g.op with
+      | not =>
+        simp only [usedInputs, hop] at hgi
+        cases hgin : g.inputs with
+        | nil => rfl
+        | cons a tl =>
+          rw [hgin] at hgi
+          simp only [List.take, List.mem_singleton] at hgi
+          simp only [GateOp.eval, List.map_cons, List.headD_cons, heq a (Ne.symm hgi.1) (Ne.symm hgi.2)]
+      | and =>
+        simp only [usedInputs, hop] at hgi
+        congr 1; apply List.map_congr_left; intro u hu
+        exact heq u (fun h => hgi.1 (h ▸ hu)) (fun h => hgi.2 (h ▸ hu))
+      | or =>
+        simp only [usedInputs, hop] at hgi
+        congr 1; apply List.map_congr_left; intro u hu
+        exact heq u (fun h => hgi.1 (h ▸ hu)) (fun h => hgi.2 (h ▸ hu))
+      | mod m =>
+        simp only [usedInputs, hop] at hgi
+        congr 1; apply List.map_congr_left; intro u hu
+        exact heq u (fun h => hgi.1 (h ▸ hu)) (fun h => hgi.2 (h ▸ hu))
+      | maj =>
+        simp only [usedInputs, hop] at hgi
+        congr 1; apply List.map_congr_left; intro u hu
+        exact heq u (fun h => hgi.1 (h ▸ hu)) (fun h => hgi.2 (h ▸ hu))
+    apply ih hrest
+    · simp [hlen]
+    · intro k hk1 hk2
+      rw [list_getD_append_right, list_getD_append_right, hlen, hgeval]
+      split_ifs with h1 h2
+      · exact heq k hk1 hk2
+      · rfl
+      · rfl
+
+theorem size_ge_add_two_of_restrict {n : ℕ} (f : (Fin (n + 1) → Bool) → Bool)
+    (i : Fin (n + 1))
+    (hdep : ∃ x : Fin n → Bool, f (insertBit i false x) ≠ f (insertBit i true x))
+    (hnc0 : ∃ x1 x2 : Fin n → Bool, f (insertBit i false x1) ≠ f (insertBit i false x2))
+    (hnc1 : ∃ x1 x2 : Fin n → Bool, f (insertBit i true x1) ≠ f (insertBit i true x2))
+    (lb : ℕ)
+    (hsub0 : ∀ t' : ℕ, HasCircuitSize n (fun x => f (insertBit i false x)) t' → lb ≤ t')
+    (hsub1 : ∀ t' : ℕ, HasCircuitSize n (fun x => f (insertBit i true x)) t' → lb ≤ t') :
+    ∀ t : ℕ, HasCircuitSize (n + 1) f t → lb + 2 ≤ t := by
+  rintro t ⟨C, hfan, hsz, hev⟩
+  have hgs : ∀ g ∈ C.gates, ValidGateOp g := hfan
+  have hused : ∃ g ∈ C.gates, i.val ∈ usedInputs g := by
+    by_contra hno
+    push Not at hno
+    have hout_ne : C.output ≠ i.val := by
+      intro heq_out
+      rcases hnc0 with ⟨x1, x2, hne⟩
+      have hsim0 := foldl_stepGate_inv n (List.ofFn x1) List.length_ofFn C.gates hgs
+        (List.ofFn (insertBit i false x1)) [] (initMap n i.val false) (initMap_simInv n i false x1)
+      have hsim1 := foldl_stepGate_inv n (List.ofFn x2) List.length_ofFn C.gates hgs
+        (List.ofFn (insertBit i false x2)) [] (initMap n i.val false) (initMap_simInv n i false x2)
+      have hmi : (initMap n i.val false).getD i.val (.inl false) = .inl false := by
+        rw [List.getD_eq_getElem _ _ (by simp [initMap]; omega)]; simp [initMap]
+      have hfin := foldl_stepGate_preserves_const n C.gates ([], initMap n i.val false) i.val false (by simp [initMap]; omega) hmi
+      have h1 : f (insertBit i false x1) = false := by
+        rw [← hev (insertBit i false x1)]; unfold Circuit.eval Circuit.wires
+        rw [hsim0.2.2.2 C.output, heq_out, hfin]; rfl
+      have h2 : f (insertBit i false x2) = false := by
+        rw [← hev (insertBit i false x2)]; unfold Circuit.eval Circuit.wires
+        rw [hsim1.2.2.2 C.output, heq_out, hfin]; rfl
+      exact hne (h1.trans h2.symm)
+    rcases hdep with ⟨x0, hne⟩
+    have h01 := wires_eq_of_unused i.val C.gates hno
+      (List.ofFn (insertBit i false x0)) (List.ofFn (insertBit i true x0))
+      (by simp) (by simp; omega) (by
+        intro k hk
+        by_cases hkn : k < n + 1
+        · rw [List.getD_eq_getElem _ _ (by simp; omega), List.getD_eq_getElem _ _ (by simp; omega)]
+          simp only [List.getElem_ofFn, insertBit, hk, dite_false]
+        · rw [List.getD_eq_default _ _ (by simp; omega), List.getD_eq_default _ _ (by simp; omega)])
+    have hsame_ev : C.eval (List.ofFn (insertBit i false x0)) = C.eval (List.ofFn (insertBit i true x0)) :=
+      h01 C.output hout_ne
+    rw [hev, hev] at hsame_ev
+    exact hne hsame_ev
+  obtain ⟨pre, g1, post, hsplit, hpre_un, hg1_u⟩ := list_split_first_used i.val C.gates hused
+  let c : Bool := match g1.op with | .or => true | _ => false
+  have hc_cond : (g1.op = .and → c = false) ∧ (g1.op = .or → c = true) := by
+    cases hop : g1.op <;> simp [c, hop]
+  have hnc_c : ∃ x1 x2 : Fin n → Bool, f (insertBit i c x1) ≠ f (insertBit i c x2) := by
+    cases c with
+    | false => exact hnc0
+    | true => exact hnc1
+  have hsub_c : ∀ t' : ℕ, HasCircuitSize n (fun x => f (insertBit i c x)) t' → lb ≤ t' := by
+    cases c with
+    | false => exact hsub0
+    | true => exact hsub1
+  set acc0 := pre.foldl (stepGate n) ([], initMap n i.val c) with hacc0_def
+  set acc1 := stepGate n acc0 g1 with hacc1_def
+  set res := post.foldl (stepGate n) acc1 with hres_def
+  have hres_eq : C.gates.foldl (stepGate n) ([], initMap n i.val c) = res := by
+    rw [hsplit, List.foldl_append, List.foldl_cons]
+  have hsim : ∀ x : Fin n → Bool,
+      SimInv n (List.ofFn x) (C.wires (List.ofFn (insertBit i c x))) res.1 res.2 := by
+    intro x
+    have h := foldl_stepGate_inv n (List.ofFn x) List.length_ofFn C.gates hgs
+      (List.ofFn (insertBit i c x)) [] (initMap n i.val c) (initMap_simInv n i c x)
+    simpa [Circuit.wires, hres_eq] using h
+  have hmi : (initMap n i.val c).getD i.val (.inl false) = .inl c := by
+    rw [List.getD_eq_getElem _ _ (by simp [initMap]; omega)]; simp [initMap]
+  have hacc0_len : acc0.2.length = n + 1 + pre.length := by
+    rw [hacc0_def, foldl_stepGate_map_len]; simp [initMap]
+  have hacc0_i : acc0.2.getD i.val (.inl false) = .inl c :=
+    foldl_stepGate_preserves_const n pre ([], initMap n i.val c) i.val c (by simp [initMap]; omega) hmi
+  have hg1_v : ValidGateOp g1 := hgs g1 (by rw [hsplit]; simp)
+  have hpost_v : ∀ g ∈ post, ValidGateOp g := fun g hg => hgs g (by rw [hsplit]; simp [hg])
+  obtain ⟨b1, hacc1_g, hacc1_m⟩ := stepGate_const_out n acc0.1 acc0.2 g1 hg1_v i.val hg1_u c hacc0_i hc_cond
+  have hacc1_len : acc1.2.length = n + 1 + pre.length + 1 := by
+    rw [hacc1_def, hacc1_m, List.length_append, List.length_singleton, hacc0_len]
+  have hacc1_i : acc1.2.getD i.val (.inl false) = .inl c := by
+    rw [hacc1_def, hacc1_m, getD_of_lt_append _ _ _ i.val (by omega), hacc0_i]
+  set w1 : ℕ := n + 1 + pre.length
+  have hacc1_w1 : acc1.2.getD w1 (.inl false) = .inl b1 := by
+    rw [hacc1_def, hacc1_m, list_getD_append_right]
+    simp [hacc0_len, w1]
+  cases hout : res.2.getD C.output (.inl false) with
+  | inl b =>
+    rcases hnc_c with ⟨x1, x2, hne⟩
+    have h1 : f (insertBit i c x1) = b := by
+      rw [← hev (insertBit i c x1), Circuit.eval, (hsim x1).2.2.2 C.output, hout]; rfl
+    have h2 : f (insertBit i c x2) = b := by
+      rw [← hev (insertBit i c x2), Circuit.eval, (hsim x2).2.2.2 C.output, hout]; rfl
+    exact absurd (h1.trans h2.symm) hne
+  | inr out' =>
+    have hout_ne_i : C.output ≠ i.val := by
+      intro heq_o
+      have hfin := foldl_stepGate_preserves_const n post acc1 i.val c (by omega) hacc1_i
+      rw [← hres_def, ← heq_o] at hfin; rw [hfin] at hout; cases hout
+    have hout_ne_w1 : C.output ≠ w1 := by
+      intro heq_o
+      have hfin := foldl_stepGate_preserves_const n post acc1 w1 b1 (by omega) hacc1_w1
+      rw [← hres_def, ← heq_o] at hfin; rw [hfin] at hout; cases hout
+    have hpost_used : ∃ g2 ∈ post, i.val ∈ usedInputs g2 ∨ w1 ∈ usedInputs g2 := by
+      by_contra hno
+      push Not at hno
+      rcases hdep with ⟨x0, hne⟩
+      let w0_init := List.ofFn (insertBit i false x0)
+      let w1_init := List.ofFn (insertBit i true x0)
+      have hpre_eq := wires_eq_of_unused i.val pre hpre_un w0_init w1_init
+        (by simp [w0_init, w1_init]) (by simp [w0_init]; omega) (by
+          intro k hk
+          by_cases hkn : k < n + 1
+          · rw [List.getD_eq_getElem _ _ (by simp [w0_init]; omega), List.getD_eq_getElem _ _ (by simp [w1_init]; omega)]
+            simp only [w0_init, w1_init, List.getElem_ofFn, insertBit, hk, dite_false]
+          · rw [List.getD_eq_default _ _ (by simp [w0_init]; omega), List.getD_eq_default _ _ (by simp [w1_init]; omega)])
+      let wf0 := pre.foldl (fun w g => w ++ [g.op.eval (g.inputs.map fun u => w.getD u false)]) w0_init
+      let wf1 := pre.foldl (fun w g => w ++ [g.op.eval (g.inputs.map fun u => w.getD u false)]) w1_init
+      have hlen_wf0 : wf0.length = w1 := by
+        have := wires_length pre w0_init; simpa [Circuit.wires, wf0, w0_init, w1] using this
+      have hlen_wf1 : wf1.length = w1 := by
+        have := wires_length pre w1_init; simpa [Circuit.wires, wf1, w1_init, w1] using this
+      let wg0 := wf0 ++ [g1.op.eval (g1.inputs.map fun u => wf0.getD u false)]
+      let wg1 := wf1 ++ [g1.op.eval (g1.inputs.map fun u => wf1.getD u false)]
+      have hwg_eq : ∀ k, k ≠ i.val → k ≠ w1 → wg0.getD k false = wg1.getD k false := by
+        intro k hki hkw1
+        simp only [wg0, wg1, list_getD_append_right, hlen_wf0, hlen_wf1, hkw1, ite_false]
+        split_ifs
+        · exact hpre_eq k hki
+        · rfl
+      have hpost_eq := wires_eq_of_unused2 i.val w1 post hno wg0 wg1 (by simp [wg0, wg1, hlen_wf0, hlen_wf1]) hwg_eq
+      have hsame_ev : C.eval w0_init = C.eval w1_init := by
+        unfold Circuit.eval Circuit.wires
+        rw [hsplit, List.foldl_append, List.foldl_cons, List.foldl_append, List.foldl_cons]
+        exact hpost_eq C.output hout_ne_i hout_ne_w1
+      rw [hev, hev] at hsame_ev
+      exact hne hsame_ev
+    have hacc0_g_le : acc0.1.length ≤ pre.length := by
+      have := foldl_stepGate_len_le n pre ([], initMap n i.val c)
+      simpa [hacc0_def] using this
+    have hacc1_g_le : acc1.1.length ≤ pre.length := by
+      rw [hacc1_def, hacc1_g]; exact hacc0_g_le
+    have hres_drop : res.1.length + 1 ≤ acc1.1.length + post.length := by
+      rcases hpost_used with ⟨g2, hg2, hiu | hw1u⟩
+      · exact foldl_stepGate_drops n post hpost_v i.val c acc1.1 acc1.2 (by omega) hacc1_i ⟨g2, hg2, hiu⟩
+      · exact foldl_stepGate_drops n post hpost_v w1 b1 acc1.1 acc1.2 (by omega) hacc1_w1 ⟨g2, hg2, hw1u⟩
+    have hlen_C : C.gates.length = pre.length + 1 + post.length := by
+      rw [hsplit]; simp; omega
+    have hC' : HasCircuitSize n (fun x => f (insertBit i c x)) res.1.length := by
+      refine ⟨⟨res.1, out'⟩, (hsim (fun _ => false)).1, le_refl _, ?_⟩
+      intro x
+      dsimp only
+      rw [← hev (insertBit i c x)]
+      unfold Circuit.eval
+      rw [(hsim x).2.2.2 C.output, hout]
+      rfl
+    have hlb := hsub_c res.1.length hC'
+    have hsz' : C.gates.length ≤ t := hsz
+    omega
+
+
+noncomputable section
+
+abbrev Cont2 := Trie → Nat → Bool → Nat → Nat → Bool
+
+def findBit (R : Nat) : Nat :=
+  Nat.rec (motive := fun _ => Nat → Nat) (fun lo => lo)
+    (fun i ih lo =>
+      ih (Bool.rec lo (Nat.add lo (Nat.shiftLeft 1 i))
+        (Nat.ble (Nat.shiftLeft 1 (Nat.add lo (Nat.shiftLeft 1 i))) R)))
+    12 0
+
+def stepRead2 (k : Cont2) (db : Trie) (id C F x : Nat) : Bool :=
+  Bool.rec
+    (Bool.rec (k db id false (setBit C x) F) (k db id true C C) (Nat.beq x (nat_lit 0)))
+    (k db (Nat.succ x) false C F)
+    (Nat.beq id (nat_lit 0))
+
+def stepR2 (k : Cont2) (db : Trie) (id C F R : Nat) : Bool :=
+  Bool.rec
+    (Bool.rec false (k db id true C (setBit F (neg (findBit R))))
+      (Nat.beq R (Nat.shiftLeft (nat_lit 1) (findBit R))))
+    (Bool.rec (k (db.set 64 (Nat.sub id 1) (some C)) 0 false 0 0) true (Nat.beq C (nat_lit 0)))
+    (Nat.beq R (nat_lit 0))
+
+def stepHint2 (k : Cont2) (db : Trie) (id C F x : Nat) : Bool :=
+  Option.rec false (fun D => stepR2 k db id C F (Nat.xor D (Nat.land D F))) (db.get x)
+
+def tokenStep2 (k : Cont2) (x : Nat) : Cont2 := fun db id mode C F =>
+  Bool.rec (stepRead2 k db id C F x) (stepHint2 k db id C F x) mode
+
+def stop2 : Cont2 := fun _ _ _ _ _ => false
+
+def runWord2 (W M fuel w : Nat) (k : Cont2) : Cont2 :=
+  Nat.rec (motive := fun _ => Nat → Cont2) (fun _ => k)
+    (fun _ ih w =>
+      Bool.rec (tokenStep2 (ih (Nat.shiftRight w W)) (Nat.land w M)) k (Nat.beq w (nat_lit 1)))
+    fuel w
+
+def runW2 (e : Cont2) (W : Nat) (words : List Nat) : Cont2 :=
+  List.rec (motive := fun _ => Cont2) e
+    (fun w _ k => runWord2 W (Nat.sub (Nat.shiftLeft (nat_lit 1) W) (nat_lit 1)) fuelW w k) words
+
+def checkW2 (F : List (List Nat)) (fk : List Nat) (W : Nat) (words : List Nat) : Bool :=
+  runW2 stop2 W words (loadF F fk .nil) 0 false 0 0
+
+end
+
+section Soundness
+
+variable (a : Nat → Bool)
+
+def HintInv2 (C F : Nat) : Prop :=
+  (∀ x, bit C x = true → litVal a x = false) → BitsFalse a F
+
+def Good2 (Q : Prop) (k : Cont2) : Prop :=
+  ∀ db id mode C F, db.All (MaskSat a) → (mode = true → HintInv2 a C F) →
+    k db id mode C F = true → Q
+
+theorem stop2_good (Q : Prop) : Good2 a Q stop2 := by
+  intro _ _ _ _ _ _ _ h
+  exact absurd h (by simp [stop2])
+
+theorem tokenStep2_good {Q : Prop} {k : Cont2} (hk : Good2 a Q k) (x : Nat) :
+    Good2 a Q (tokenStep2 k x) := by
+  intro db id mode C F hdb hinv h
+  change Bool.rec (stepRead2 k db id C F x) (stepHint2 k db id C F x) mode = true at h
+  cases mode with
+  | false =>
+    change Bool.rec
+      (Bool.rec (k db id false (setBit C x) F) (k db id true C C) (Nat.beq x 0))
+      (k db (Nat.succ x) false C F) (Nat.beq id 0) = true at h
+    cases hi : Nat.beq id 0
+    · rw [hi] at h
+      cases hx : Nat.beq x 0
+      · rw [hx] at h
+        exact hk db id false _ F hdb (by simp) h
+      · rw [hx] at h
+        exact hk db id true C C hdb (fun _ hC => hC) h
+    · rw [hi] at h
+      exact hk db _ false C F hdb (by simp) h
+  | true =>
+    have hinv := hinv rfl
+    change Option.rec false (fun D => stepR2 k db id C F (Nat.xor D (Nat.land D F)))
+      (db.get x) = true at h
+    cases hg : db.get x with
+    | none => rw [hg] at h; exact absurd h (by simp)
+    | some D =>
+      rw [hg] at h
+      have hD : MaskSat a D := Trie.All.get hdb hg
+      change Bool.rec
+        (Bool.rec false (k db id true C (setBit F (neg (findBit (Nat.xor D (Nat.land D F))))))
+          (Nat.beq (Nat.xor D (Nat.land D F))
+            (Nat.shiftLeft 1 (findBit (Nat.xor D (Nat.land D F))))))
+        (Bool.rec (k (db.set 64 (Nat.sub id 1) (some C)) 0 false 0 0) true (Nat.beq C 0))
+        (Nat.beq (Nat.xor D (Nat.land D F)) 0) = true at h
+      cases hU : Nat.beq (Nat.xor D (Nat.land D F)) 0
+      · rw [hU] at h
+        cases hu : Nat.beq (Nat.xor D (Nat.land D F))
+            (Nat.shiftLeft 1 (findBit (Nat.xor D (Nat.land D F))))
+        · rw [hu] at h; exact absurd h (by simp)
+        · rw [hu] at h
+          refine hk db id true C _ hdb (fun _ hC => ?_) h
+          have hF := hinv hC
+          obtain ⟨w, hw, hwv⟩ := witness_U a hF hD
+          rw [Nat.eq_of_beq_eq_true hu, bit_pow, decide_eq_true_eq] at hw
+          intro l hl
+          rw [bit_setBit, Bool.or_eq_true, decide_eq_true_eq] at hl
+          rcases hl with hl | hl
+          · exact hF l hl
+          · rw [← hl, hw, litVal_neg, hwv]; rfl
+      · rw [hU] at h
+        have hCsat : MaskSat a C := by
+          apply Classical.byContradiction
+          intro hn
+          have hC : ∀ y, bit C y = true → litVal a y = false := by
+            intro y hy
+            cases hv : litVal a y
+            · rfl
+            · exact absurd ⟨y, hy, hv⟩ hn
+          obtain ⟨w, hw, _⟩ := witness_U a (hinv hC) hD
+          rw [Nat.eq_of_beq_eq_true hU, bit_zero] at hw
+          exact absurd hw (by simp)
+        cases hC0 : Nat.beq C 0
+        · rw [hC0] at h
+          exact hk _ _ false 0 0
+            (Trie.All.set 64 _ hdb (fun c hc => by cases hc; exact hCsat)) (by simp) h
+        · obtain ⟨w, hw, _⟩ := hCsat
+          rw [Nat.eq_of_beq_eq_true hC0, bit_zero] at hw
+          exact absurd hw (by simp)
+
+theorem runWord2_good {Q : Prop} (W M : Nat) {k : Cont2} (hk : Good2 a Q k) :
+    ∀ fuel w, Good2 a Q (runWord2 W M fuel w k)
+  | 0, _ => hk
+  | fuel + 1, w => by
+    change Good2 a Q (Bool.rec (tokenStep2 (runWord2 W M fuel (Nat.shiftRight w W) k)
+      (Nat.land w M)) k (Nat.beq w 1))
+    cases Nat.beq w 1
+    · exact tokenStep2_good a (runWord2_good W M hk fuel _) _
+    · exact hk
+
+theorem runW2_good {Q : Prop} {e : Cont2} (he : Good2 a Q e) (W : Nat) :
+    ∀ words : List Nat, Good2 a Q (runW2 e W words)
+  | [] => he
+  | w :: ws => by
+    have h := runWord2_good a W (Nat.sub (Nat.shiftLeft 1 W) 1) (runW2_good he W ws) fuelW w
+    exact h
+
+end Soundness
+
+theorem checkW2_sound (F : List (List Nat)) (fk : List Nat) (W : Nat) (words : List Nat)
+    (h : checkW2 F fk W words = true) : ¬ FormulaSat F := by
+  rintro ⟨a, ha⟩
+  exact runW2_good a (stop2_good a False) W words _ _ false 0 0
+    (loadF_all a F fk (t := .nil) trivial ha) (by simp) h
+
+def F_3 : List (List Nat) := LinkN.enc2 4 4 (LinkN.rowFun 4 f_3) (List.range (2 ^ 4))
+
+def c_Kw_3 : List Nat := [
+0x1002250000089000000000022300000000f3002220000000000000003c800002210015900000000000000000158000000000000000000003c400000000000000000000000000020427881573c21f2b8ad000003bc00879563ba1d000ed555540000054cec00000870ac00000000000021b09952868eb0021900000002180000085c000000000000544002ac00858803a8008540085213002122a81a540a93a54f53a118400083c00534485320e0000052c00000a80020d1fd4a83000000005240082c000e81d29c331f8e839ce600000000001f4000000000000000000000000000000a600000000000020a824000000000000294000020800000000000000000207000000000000000520000000051c0000000000e5184e41f060518000000038c0038800000000000081a05000a48100051400000005107b000a380d4300000000e1000008080000000000001ea015094100000000005007911ca23805f17800000001e0004fd3e4f60000000000777fdfe7f4df28400281fc7ecde374dc1185d0013c001fa7e5f87dc0000000000000000000000001f67d5f400000000007ccdb0000000000000007c9f100000000000000036800000000009f0005c4edf000000364000000000000000007bc007b800001ed4e9394e07600000001ec7ac00000004dcd80009e7a8000009d7a4d71d49c26c004d8007a1e71d1e600135358000000016c00795e4355e378934001e17813377c0000000001de0000077400000004c931000000000000000000007700000000000003505a000004c000001db0000000000000004bc0076845000000000076400000730000076072269d74b800000000e400759d5751d311000748994b45934c320141100c060200c004020100b,
+0x13f8000000000000000000000000179000000000000000000000000000000000000000000000000000027000000000000000000000000000026f00000000000000000000000189b800000000026d9b0009ac00000fd00000000000026a00000000679a400002680000000000000000a40000000000000000000000000005e000000000000000000000005dc8600000000005da675d4fc000120ed749997300265990852d8000002300000000000000000000001720b0000000098e6298400000000d0285c5709825f1986521083000005bc000000000000000000000000000000000000000000000000000000000000002d400000000025e0000000000000000000000000000003ec000000000000974000016e2d000000009725b000005b4000000096800000000000000000002590000000000960fa000000000000000002570000000000000000000019256000000000000000000f920a550000000254000003e0b30000094e520000000063944000000000000000009416c0024f5ad6a938000024d0024c92e4a9240000000000000000000000000000000000000000005a64800000000000000000000000000000091c000000000168918002ca45000009100090c00000000000000000000000000059e42598000000000000904000000000000594009016400000000b10016358800000008fc008fa3d8f0000000000000000000023b0016112c4a1263a002398e2378d80000000000000000000000000003dd600000000000000000000057c0000000000000015e00000002358d0000000000000000000000000233000008c8008c400000f600000574b03d4000000000000188008c22f8ba2d570003d22c8ae2a0000056caf0015a002298a22789800,
+0x132eb76c400000001bc000006e0dc9500000474000000000000001b0ad854000006bc000000014c520002e000000b4191b4000006c0000047000000000d8510fc00001ae000000003e2501b0000046c00000000f40d000ca0000000000001adad400468000000000000002b40000000000001ac000000000000000001ab6a919000000000000000002b300000002b200000001a9ac5a800000ac050abd18ab84fab5174591500000001a769aac00000aacc900000001a5002aaaa40032000692a81ac00a9ea668c0000000002a5a90000011400000a8cc7689a1a8aa144c93001a067c4e67912248c600000676a0a7d9c44510244000029e3159b66a9d664c40d4002429ca6c0043c8f660000000030c00a680000000002990000000000000000029800000001970000000297001960019565296000000029500000002940000000000000000000064e930000000292002916486a0008e309910000000190a40000000000000000000018f0000000000438000028f4368e4308d000000028d0028c00000000c142cc0a2cbf63800000002f98d0018c42909a2a894208c0018b0018a62400a228722d07000000010600000002862f6851a400000002f04da100000000002836200000000a080000000000000000000000000000028100000001870000000105a027f00000000009f80000000000000000000000001869f400000000010400000000000018540c00000009f0006100000000000000000000000000000027b60c0000000000009e88a000009e4009e0009dc0000000000bb001022240000000608ba2e400001810010140276002750006813000000003fe74600005fc88002739c8002e17e0f000000005f487000b70000000000002715f17b5e800,
+0x1000000000000000c14000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003047440000000000000000000000000000000000000000000000000303740000000000000000000000000000000000000000000000000012b0000000000000000000000302000000000000000000000000010cd110800261cf000004a9ce0c42b088170000000301c02ff000000000000000bf8000000000000bf5cd0000000000000000000000009342fcbeefabe6f8bdc00002f6bd6f400000bcef2bc400bc1cc72c00729c9001c800000000000000000000094cf4a52849eef71dc6715c4bb800bb400bb2eb002ea70ee9ba0000000000000000210801f0781c709c149897b9ee6701bf495be000000000000124b96e4b8dbd6f1bb6eae2161b9339b8259b70a810002e105857092e048c15b7edeb7400002dcb6edab6400002d801c0f05000b5ccd0380a0c2d600122b56d4000000000000000001b6002d30000000000b4800000000000000000b44000000000000b4000002cf0000000000b38000000000000b36cc0000000000002cb000000000000000b28000000000000002c9000000000000000b20000000000000002c7000000000000000b18000000000000002c5000000000000000002c4000000000000000b0ec200000002c1b02bfafabd001b5000001042f00000000006d2bc00121aec00000000000000000001b36c800001200000000000000000011f0000000000002baae4000011e000000000000000ae00000013000000e0401c40000056000000000000000330700005500000,
+0x400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000c2b094b0d20000000000000000000000000000000000000000000000000000000000000000000000c200000000000000000000000000000000000000000000000000000000000000000000003070000000000000000000000306000000000000000000000000000000]
+
+noncomputable def c_K_3 : List Nat := unpack 10 c_Kw_3
+
+def c_Sw_3 : List Nat := [
+0x15300b9139b50de3b16200014869d098005300b9131b50a284d60000148695090005300b9129b50a28496000014868d038bc2666f40380e036258df924001d49a123f36e0112624b49492524000490cb6b4152002c00db8cd34a38477055588aa0519520a8b0c0430a2f4000d797536c0057f9b619a6a5038f123eb208a87b100049628086145e8001af2e634800afe1a4335581461e0475631150be200092c5010c28bd00035e5c512001084334cd0a014e0f95eab314a890d9aca010c28bd00035e5bd2c9cc028b80948ce2f60c4bc9b736c348dc042010c28bd0005606bd3e25800a489772ed5d6ba5742e72f600038273370004210cd34c96477055588aa52c1520a8b0c0430a2f4000d7a7936e004210cd3549747891f5904592d880024b140430a2f4000d7a7736c004210cd3509707811d58c4592d080024b140430a2f4000d7a751a43495d8cf5f6be97caf85eec297e17b000ac8bd2da2f60013f9795b25ec0017b244b60bd8000de334012ae19a254148ab0a8b0c1502102c0014c0404fa6d4291751a4aecdc1b736c0509117a2f29c160000f0e5ec012ae19abd5792ef6142b4092c50425e40b270000a602017b36a32d34ac4001e1d5597a004ab866af45e272ce4b0a158049628164e00014c0402f46d429174580003c3aa92f2470a800255c33579af0394720e3b0a5820014c0402f26d4290fb580003c3aa74e06d8692bb3706dd3817b2f45e40a122001e1ee827d5a69f4003c936a6d53e80078eb2968a7d000f1564ad04fa001e12c859e9f4003c158eb353e80077cb196627d000ef562aca4fa001dd2c45929f4003b9586b213e80076eb0963a7d000ed160ac64fa001d92c058a9f4003b157eb113e80075caf961a7d000eb15eac14fa001d52bc5bcc28002b5576b7585000362ab96e30a00028d4c2d46140031427d59c9f490814578b08daabb5b6b2d572d75a4a60661225beb015fabe57a003ddb0a,
+0x13b487037ac4000a600c0a857e028179320b015cc092d30e0a4001ab14841c81a353041107f0430142e0c012d264160058092b20a4ab1030006ac5231430e48c5c871020035722e35c40038f31421a564060320763cc0800d3786ecdd0295780014c1b2442a00ee00a1722645c132130b24001ab148c50859562b261d1400d3ba0241482e36a0014c00c0642195e000356292090032640014c02e2b261d1400d0524c8da80c0642189600a3bc2e0c01d6578000d58a4628424818005300fcab1030b2b142820d4ea0e15f000356290848093bc02cf01df2647780010e8607740592e1a61648184430400087314634c80048db016024148711722a00c2bf1a61648195607eb14eea81446ae965000082a611b83c5785c0138c313e014910971b68d90c9fb2f400004871686815028eb56c0095700861489509a1240e320330ca5860006e2982f40003897913cac0d5237004ab82112929c53416abf2941ad5f14807caf4000715606a8528dc004ab8db039034af0208300ca0a8320211060584103306837000298058044490a157e32c7e1141c25e9620000121c5a19751b6009570d20720695e0410601941506404220c0b0820660d06d8005300b0088921beafc29085226500bd2c000002438b432e68d8012ae4480e40d2bc0820c03282a0c8084418161040cc1a045000a601b81709e17d628350443149e17a57c000048716865c50c80255c9641c81a578104180650541901088302c208198340b80014c06d05031ca12c207a0ac480a02f4af4000090e2d0cb79fb00a488fd8dc1b61142e0002ecd0a3da0b0001054c036432b0849a0b57a00004b1b6206ad1a8104708dd1b23500084a9a22811e8501217b002334870004fac39bbd7e0e089c018681760001d03c88d529a19e8040630f400400c07c0f01d036003a931469050d130052443746e0db08a1700030e2f11ed0a0005300b9141b50a2851600001486a512800,
+0x10dcb087781258a009570420725580d2bc29c53416abf2941ad5f14807caf40007100c294320a6034af0320005300b0088922f4afc199420001c4bb30f06830c4f95606809c1e2bc2f40003897690027c199702ac0cc6e0000e36e4d50a50c8014910e12283f065ac4402688bb9af5825e82f05d0001c4bb4802f027c1a00255c1081c956034af0180650541901088302c20800071b726aad98a5066009572240725585301a5780c0328330681141526b0422100b0b50744480029806e05c27ac506a0886293c00a488970a11be514ac17a57c0003897661f204a100255c9641c95614c0695e0304d80a832033068170108840744480b26a4daabc002980da0a0639425840f4158901400149112e1421ec2f97a57a0003897661f2064695846e0f15e17327e0e8890a84be09c6189f2ac5e80007161f204bc92e206734001ab55c2a00292246e28c64066194b0c3d85f09e05c1bac514a4647e9205940014c00c0380095700861489509a1240e370b783306882c9612e150af0bd0000e2d08ab0f30121604c03b01425c1797c25a0340a8000e2c3cbb92c00e78c6a0bc3e2a50abab958e7cd4b8f2364b257e9b70063094c95200c34c070cc5081f0648b608001491237146320330ca5861ec2f84f02e0dd628a52323f4902ca15c0b8da8005300300e2bc004ab80430a44a84d092071b85bc198342585e8540000e2d098712e00e4ecfc9f83ee7d80014465b1906980b25c34c2c9020882240010e62ac6d9080326482c6e800684c3a3d92c416811552684ce86c2a2c30680cd2f0a6034af0e69032f400038b423562a0051862605608f2c805e0ec9680d0520c8062bc000a600c0a830eafc99098258000d58a420602c989862b0479641de0140bc1d92d01a0c8062bc000a600c0a830eafc990f30120a4818003562908512c0167449600021c418854131e604079a2b4548a400212a2e4b40800d1e60ec1900c5788d119a7b,
+0x10320615f803026308a90060281f0648b60802b8171b5000a605080255c0218517a20689509a1240e190178150682ec411560001c58b839246040068f52021843395b2fc02c3908807012c2188701425c9900924211849011058afc3d0c70501b56106009e05c1bac50001905d2981425e81a0000e2c498831606401c1c8da52c8808f2c80e622c2385057c1684507e126af4f40130f60391301402a06436011124118502bf004ab80401a6145e81912c0681f4738e61ca0315e0822ac0003889f142580960340088e8250490908e400071a96209200e03445dcd7a8c3d68595aac100604c260d42ac010031c132055437ac4004ab80401a6145e81912c0681f4738e61ca0315e1c024a2596b1ef1b00003889f2820e40190d2721a44f00713e1fc2888308e140410130fc24c1307002e13c301842ba040068af1e815d6284c0f60382101404a250140c70f42242200b0e22647f8392000284b82f0660240a8761200ac1eabd0ee3141103557c1e4898850a4b00711141f832d622c2004ab80401a6145e81912c0681f4738e61ca0315e1560001c44fb1514000c6009d2184e00003a696d381b13f13e00c458732184dc0003a68ed381b13d10600c4505a0d24e80003a68ad501b13b10401c6a1e23c24cc0014428511c3d8071ac1d0c605b5221d486800288d39aa1426900f43280713c1a49c10c13626884000288d39aa1426900e42f82021a7b00200603e0780e81b001d498d34e286108080af1e86e44b8345c2b54ae0000e3474848390164bcc18721100e02584310e00087310624c598f0050660149109f2ac30c1383c5782846f83328cac5372b758c2804802b07aaf41c97a0001c4bb03400a4891baf6004ab80430a44a84d0920720628c64066194b0c3d85f09e05c1bac514a4647e9205940003217d068a60bd0000e25d84f0390164bcc18ed0aab10390881d214d6003809652c2188729202902932012484740ea,
+0x10d81f4062bc1d8550a986f58819131a64058afc7d97618c18c542622e231031001120334888813989941d17a001d49a5b1068a6b1a4178b720a8012ae14e0f95e8300542b0092c502c0014c000358aa9560a06f2a98d509e0c80046699f1022f44e0200080180f81e03a06c6618a1220e8500390c418c1a8220c82c8278241205ec200780ba1795f17a00050da5b4568cc564009205a2a408abf010c28492604c25c4620011203344b8b51082a0b917a0006b18a96e2e05dac0d872f027adc0a0004ab81802a04205800298104000d609e54caa0d52aa5586b84900255c2ac2a2c305499842aa02825e810816000a60411b600a488490003585b8b8176b0e5e04f2a65506a835897004ab8181752ec680a017a15a0496282102c0014c0821a4000d658713ca99541aa0d65cc4900255c8781fac54300d96121041e0615f8003586a8d70a1104004480cd33843c005828fcdec320052444f89e8002dc5c0bb1788fe13c029220485ec9f13d338004480cd2202c8200320bc1741a0110580888d97a44c0640c2bf0003401000400c07c0f01d0362554c05008eaf80014368c6b41c8312f23389412724c5ec1c82e0005d8b71432e09f020005244c2584014046000a19762dc5c13e1780720c4bc8b24a8949289104a66740089019a1341700068cdf1bdb159020d0880b20625e4e31c538870cbd82e0022406684d0f0001a337c6f6c54bb8323702400027305c4d4458472360886287706413d5f06501c0941b2c204c0fd62819030afc018131845480301402a1f0648b60800d05702e36a0014c0a1004ab80430a2f440d12a1342481c320ba0722ec411560001c4481341141f8d682b1201d95e86501c0941b2c204c0fd62819030afc018131845480301402a1f0648b60800d05702e36a0014c0a1004ab80430a2f440d12a1342481c320ba0722ec411560001c58884f26c3003f9ae10a44c3cac00ca038128365840981fac5,
+0x125a03411827078af0000d05300600ca2608011044a324f21081287d014738bf8140424286b8200080180f81e03a06c07897054afcbd000286c5988052372604118102b82bc7a10001675c388991fe000a180320c8298a8402469cc0800d1ea404308672b65f8058090461c844038096148850d70400100301f03c0740d80f12e10c43800286c59880050281001c8d1256338bd8312f22104908205c050118002869f04b8052440e5762ea1204ac689272f6050118002869f13b8920800e46892b2505ec0a02300050d3e279108344930140461001c9c21205ec001434f89d4410312f2718481c538870cbd82e0009f0bb8390625e52b95154e0a04a24e2d45a52688f0022406688e0607914281c0180800200603e0780e81b12a09c1e2bc0001aca603957ca601b2c22f40b80014335b2ec3e8241205ec200dd0b81150a000286c3a3d830014104bf8330c83b42aac4264024148e805aafc7506e5843bc092c5206000a1b166206ac1509c08c2441d00119a318318aa0a6b000417a00a488db0d24489645e82a20c354120902f696067b0a02c0c01000400c07c0f01d03605011800286d2d881ac35408448846042014910242f66d8692244b20e8180011203346206220c3552c0cf14e0f95e8086145e80b0391164d41000400c07c0f01d0360501186400050da5b106261488e150004ab8e51c838ec2960800530208290fb0fab00001ac3546b80b00255c72ce4b0a15804962816000a60410522e8249600003586a8d72a60fa0d00897a1242d4420003586aadc030004ab83e80c5783b0aa1530deb101800054caa0d61ae3542483594b57c40c00313356190168a957e0218517a000df0d783405a2a55f8086140c05a8841505c81a8220680441503927e2f44e09220c3541000400c07c0f01d036330c517a57c000a1b4b620d198a821004ab8558545862b4092c504205800298104000d62a65506a84f1ae06000957211,
+0x15167a80181301e41c3a0004fade9c038e2ee1ada483c00a4292393f04015c0800d2bc614308670160242b1db4f851cd38fa3243641c04b01000c0980f18216c0027d6f4e28bb86b6aa0201e0052148392393d03e5b0c7a43556388198090ac1d8cc86220a1680400302603c460750009f5bc37a70c5dc35b4f0780158b2472760787b98947c66c3b8004fade8bb86b48e0e58980800e0380105b1821d4460030262f8b201b0e83580400f40018cd00004fade1bd37e714e38bb86b692d3daa8080780164181d2be41052118168650b400400c58c5f1be2480400695e30a51cd38fa324364308670ae02c04b036040541c04b0ee66c7b9880e600c5f8c10b601c0700f0040500027d6f0de9c538e2ee1ada7b550100f002b4a27c5012301b3321888285a00604c0788c0ea1d843843016024e81cf2540080a8004fade0bb86b69e0f002a46276050020062c82f8b11613164944b00701c0084e98d0062fc8389b134003a9349078c5da544c0100100300803e0780e81b01e25c001430042f44e046122204888a905aafc008cd3421e402922048240bd9b61a48912c8aa004ab8748300a6b00558545862b45601258a888d9aca0460504b820001d48a1a47010009570086145e881a254268490380035829011805244090bd87844c0640c141544288350280da1782e84d0220b15f80112033550a5512e214d70000dc1f5612980a21fc601360600800200603e0780e81b12ab00bd0002866b40a005244090bd87844c0640c1fd3f83794e85d09a044162bf00224066a9c4a00acd68001a0a604987e1144d00b02105418c850d72dc65c9da823ba0241180a39c2e80a0520400100301f03c0740d80f12eaf4bd000286c5818001120334630aa0a6b00d615a3686d40430a2f4002c3d9c35e0a81f14957a40c003113560842b8fe04604117a2e45a8b13900b3aa750e99d24e2000a1b110060500089019a6787c0110d82381817c,
+0x1100049628f023ab187891f590568da1b500a488120902f66d8692244b296067b0a000294d78141f242d209a30f40013eb832ee1b523837634040038021b0a3c4e98d0e66202d105000511a5346688d481c8080066512388d1620100300f010654599170c0610ae81001a10918a763b015c0582a040050050b703e0240aa780009f5beb837125dc36b4a68cc398c3526acd691f03c008429230400066251d88d4880001d346078d552080803cc04010150100100300f0802fc4099f08c400578004fadf4bb86d6948f81e00348c91083a1108400c5f1635105840003a6940f1a4a430803d93f130020034de1bb3740038f32601000c858301fe1c4ac800e3c00c8682a1e61604c00021d04c0f80317e07c468b10080180f12a0040540400f16645c301020b20013eb892ee1b5a523e07891922003212080050b70b02242200000cc380231b20e074050b70b05f444844016024e81cf2540540380e004020078da52a5a06ca9248c1e8d18f92165940199531e9080027d7065dc36b0e6a4d59ad03c0089192281400604c1010b2ca0100303003c0500402a0f207440911166458052833ba0bc9900902a1184887a54a1808a81b32e34c0700f0f8ad0b71ac1f2a980027d6fade1bd37e700e0dc3389714e39ca9770d60e00181303e23458800ea4d25aa83c2745012183000e0380109637e490de800ea40f11f81b3d2a291f81b00e0380100801e1d0c59620280013eb786f4e29c71770d6d25a7b550100f002a460729141005b5202c40380e004b98007526aa0f09d14007290c0f80701c009729be001d481e13a2809040f00400c704e012512c003a903c48c504040570200347b1040c219c058090ac4c53f8a42302d0c99f207012c040030262309c80701c03c0102003e1c8440f52020780027d6f0de9c0386714e38bb86b692d3daa8080780158b247054040068561ec57c820a42302d0c98da0c219c042304ee38151a56,
+0x113e5d9a480801004d0a85358053035abe4180f95ea1d0aab1007800072294058b00244240c86c02202cbd2bf008038250490901a00301c018af0078030280740d8100000f13e97761e27c0a9091600100704a092120340060380315e00f0360407c19d0022406684d0f00480001a0745e94c0200060500e8000789f4bbb0f6f802c218fe3fc078a180b2b22645c9d94f40840200e0941242406800c070062bc01e00c0a01d036040050b80764b40688603e0240a8000789f4bbb0f13ec5009001120334272ac2da3900b87004c644b38120ac03d6297a0009f41c97761e27d23b146340842f81304a0d96102607eb1401019030afc078000722841002551c5980200e0941242406800c070062bc0360404a0280d4004480cd3300ac1eabd2f4b08078000780e58dc878f827c0f14f2e64a416abf01e002dc0a503439009227160a244d819030afcb328d26e01c098023cc0941b2c20ac0100723d478a1c0f0bc3ca79d4301a36e0402701706eb150588f0022406690e2d609c8d00002ca600601c09801807abc2f40013e83703a049138320220b15f82223650c350280dab087204e02e0dd6281541623c0089019a438b5827234070260065780000b2980a011c07abe2f40013e83768c068050db05e0ec9680d10c07c0480061ec518d320e3c048038130043583a10729e0b55f85b18287c092c50ea230a886e58403c0003714a0583d8130040022380600c0400024901c0380800028a04c098100000ec0a09501e003a98100141053a033042190748535803b42aac4264024148e805aafc7506e5843bc092c502c0501180035803c5988d48a45c301020b202c1501d020100702a41f46a05a1aa36e0c0521a90062f03d80249ea6c0980801c03c318c61eea7c310c42d8698050b703e7e94d20a034af0178330120543b19a0eea783c9a11c4694008cd0700d05383e57a83835abe15414d60217238b050d06e5843b82aac4,
+0x101e001a30000fc0000780068801037ac40080025f0050a2b000200096c00c282be00800259001126af4020009600000000153000c0009e0081940982506cb081303f58a0080c81857e03c0500014200c6800f0140005280100a488040e309c05c1bac51441a81406d5841782e84d0220b15f8011203344720b0720a41391a0381300300f5780000b0030280114c0092f40001e00a00002d4c0200002781c80402a00c2600401c128248483d00500301c018af00781b0200201480007827c048312f23389412724c5ec170004f85e40430402008c029220140340089019a0481583d57a0881aabe2f40241c8080009f04f83948e5e00a88302811c282be04a2501406a1445e9610210980180e00c57803c0009f0721b49d17301a55d499f0034ae137ab240c5e96380f00027c1c86d2745d40500524438c270170e00983493a58a80ca21a40cc6c07598e3da03d618011203340902b07aaf41103557c5e80017613e0e4bc1702760244d1080321b00884d0bcafc0780702600983b0660a040189792d45a44780119a23822827078af0bd1c21205ec170004f827c1ca472f05c40401755a5b43802632259c6d8b0212079010de00a4880d0210462684d90801000466812048240bd82b07aaf41103557c0540502f0764b40688603e0242b160008038250490901a00301c018af00d81001eb140000b5300800181403a5e80003c4fa0a403813004278348260e005c2714558a7b8c70eb360198d21442f4b0c0000b530080078000724e89e06d2de08cfa9961e46c4bc1ab410b240381300427c0a07f0a2b00128940501a85117a58400005a9804003c000360724e89e06d2e608403813004278348260e005c270e358a7d0cb0f23625e0d5a092f4b240000b530080078000724e89e06d2ea068279ff1bc660878002f0de5bd9760d60482785c08a2381383c578090bd90f0440d55f001120334cf0f80221b00c80f57e5e80027d,
+0x201c09802000010028030000006c0010005040009d0000009f8040e60100013d00a1680280027600cc80030140022b8011800040500089e000458000140022580411401005000892014aa80501e001a90030fe00c0780069400423801]
+
+set_option maxRecDepth 1000000 in
+set_option maxHeartbeats 0 in
+theorem unsat_3 : ¬ FormulaSat F_3 :=
+  checkW2_sound F_3 c_K_3 11 c_Sw_3 (by decide +kernel)
+
+theorem f_3_eq : (fun x : Fin 4 → Bool => f_2 (insertBit ⟨4, by omega⟩ false x)) = f_3 := by
+  funext x
+  revert x
+  decide +kernel
+theorem f_2_eq : (fun x : Fin 5 → Bool => f_1 (insertBit ⟨4, by omega⟩ true x)) = f_2 := by
+  funext x
+  revert x
+  decide +kernel
+theorem f_1_eq : (fun x : Fin 6 → Bool => f_0 (insertBit ⟨3, by omega⟩ false x)) = f_1 := by
+  funext x
+  revert x
+  decide +kernel
+
+theorem lower_3 : ∀ t : ℕ, HasCircuitSize 4 f_3 t → 5 ≤ t :=
+  LinkN.size_of_unsat2 4 4 f_3 (List.range (2 ^ 4)) (fun _ h => List.mem_range.1 h) unsat_3
+theorem lower_2 : ∀ t : ℕ, HasCircuitSize 5 f_2 t → 6 ≤ t := by
+  exact size_ge_add_one_of_restrict f_2 ⟨4, by omega⟩ false
+    ⟨(fun k : Fin 4 => (12 : ℕ).testBit k.val), by decide⟩
+    ⟨(fun k : Fin 4 => (3 : ℕ).testBit k.val), (fun k : Fin 4 => (0 : ℕ).testBit k.val), by decide⟩
+    5 (by rw [f_3_eq]; exact lower_3)
+theorem lower_1 : ∀ t : ℕ, HasCircuitSize 6 f_1 t → 7 ≤ t := by
+  exact size_ge_add_one_of_restrict f_1 ⟨4, by omega⟩ true
+    ⟨(fun k : Fin 5 => (28 : ℕ).testBit k.val), by decide⟩
+    ⟨(fun k : Fin 5 => (3 : ℕ).testBit k.val), (fun k : Fin 5 => (0 : ℕ).testBit k.val), by decide⟩
+    6 (by rw [f_2_eq]; exact lower_2)
+theorem lower_0 : ∀ t : ℕ, HasCircuitSize 7 f_0 t → 8 ≤ t := by
+  exact size_ge_add_one_of_restrict f_0 ⟨3, by omega⟩ false
+    ⟨(fun k : Fin 6 => (1 : ℕ).testBit k.val), by decide⟩
+    ⟨(fun k : Fin 6 => (3 : ℕ).testBit k.val), (fun k : Fin 6 => (0 : ℕ).testBit k.val), by decide⟩
+    7 (by rw [f_1_eq]; exact lower_1)
+
+end PEqualNP.Outside.V_meta_95025__k8.Helpers
+
+theorem PEqualNP.Outside.V_meta_95025__k8 : PEqualNP.MetaComplexity.HasCircuitSize 7 (fun x : Fin 7 → Bool => (6672207239338882879798736912314078519 : ℕ).testBit (PEqualNP.MetaComplexity.tableIndex x)) 8 ∧
+  ∀ t : ℕ, PEqualNP.MetaComplexity.HasCircuitSize 7 (fun x : Fin 7 → Bool => (6672207239338882879798736912314078519 : ℕ).testBit (PEqualNP.MetaComplexity.tableIndex x)) t → 8 ≤ t :=
+  ⟨PEqualNP.Outside.V_meta_95025__k8.Helpers.upperHalf, PEqualNP.Outside.V_meta_95025__k8.Helpers.lower_0⟩
