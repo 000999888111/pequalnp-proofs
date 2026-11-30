@@ -139,15 +139,35 @@ jobs:
           # The head commit, as a 40 character hash, before it is used in a URL.
           head=$(jq -r '.head.sha // ""' "$W/api/pr.json")
           printf '%s' "$head" | grep -Eqx '[0-9a-f]{40}' || { echo "REFUSED: the pull request has no head commit"; exit 1; }
-          # The whole tree of the head commit: it says whether the file is a plain file or a link.
-          get "git/trees/$head?recursive=1" "$W/api/tree.json"
+          fail() { echo "FAULT: $1; nothing was judged"; exit 1; }
+          # THE ONE ENTRY OF THE HEAD (30 Nov): no recursive read of the head's tree through the API (it is cut short at 100,000
+          # entries and was capped at 20,000,000 bytes, so a large tree refused every run). The one path, taken from the file list
+          # only when it holds exactly one entry of the outside folder's shape (else the listing stays empty and the guard refuses),
+          # is listed from a fetch of the head commit by its 40-character id: its trees only, into a fresh folder that is never
+          # checked out, built or run. ls-tree -l fetches that one blob's size from the same remote; a fetch or a listing that
+          # fails ends the step, with no other read to fall back on. The path reaches git as an argument after --, literally.
+          # HEAD ENTRY BEGIN (the same text in both jobs; tests/head-entry.test.sh runs it)
+          name=$(jq -r 'if type == "array" and length == 1 and (.[0].filename | type) == "string" and (.[0].filename | test("\\Alean/PEqualNP/Outside/[A-Za-z0-9_]+\\.lean\\z")) then .[0].filename else "" end' "$W/api/files.json")
+          [[ "$name" =~ ^lean/PEqualNP/Outside/[A-Za-z0-9_]+\.lean$ ]] || name=
+          : > "$W/api/entry.lstree"
+          if [ -n "$name" ]; then
+            [ ! -e "$W/head" ] || fail "the folder for the head commit already exists"
+            git init -q "$W/head"
+            git -C "$W/head" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+            GIT_TERMINAL_PROMPT=0 git -C "$W/head" fetch -q --no-tags --depth 1 --filter=blob:none origin "$head" \
+              || fail "the head commit could not be fetched"
+            GIT_TERMINAL_PROMPT=0 git -C "$W/head" --literal-pathspecs ls-tree --full-tree -l -z "$head" -- "$name" > "$W/api/entry.lstree" \
+              || fail "the head commit could not be listed"
+            rm -rf "$W/head"
+          fi
+          # HEAD ENTRY END
           # One place decides: exactly one file, added, under lean/PEqualNP/Outside/, the allowed
           # name (so no path can climb out with ..), a plain file, at most 512 KiB, nothing else.
           # THE GUARD MUST SHOW ITS WORK (2026-11-26): a call passes only on exit 0 AND its fixed last line
           # "GUARD OK: <mode>"; anything else, silence included, stops the run.
           guard() { local out; out=$(node "$W/base/.github/scripts/outside-guard.mjs" "$@") || { printf '%s\n' "$out"; exit 1; }
                     printf '%s\n' "$out"; [ "$(printf '%s\n' "$out" | tail -n 1)" = "GUARD OK: $1" ] || { echo "FAULT: the guard did not say GUARD OK: $1; nothing passed"; exit 1; }; }
-          guard pr "$W/api/pr.json" "$W/api/files.json" "$W/api/tree.json" \
+          guard pr "$W/api/pr.json" "$W/api/files.json" "$W/api/entry.lstree" \
             "$GITHUB_REPOSITORY" "$DEFAULT_BRANCH" "$W/in"
           # THE NUMBER OF A REDUCTION (outside-guard.mjs checkCutNumber): a reduction's k must be free on the base and in
           # every EARLIER open pull request of the same step, before the checker spends a minute; the refusal names the
@@ -855,8 +875,29 @@ jobs:
           get "pulls/$PR/files?per_page=100" "$W/api/files.json"
           head=$(jq -r '.head.sha // ""' "$W/api/pr.json")
           printf '%s' "$head" | grep -Eqx '[0-9a-f]{40}' || { echo "READ-JOB: no head commit; no receipt"; exit 1; }
-          get "git/trees/$head?recursive=1" "$W/api/tree.json"
-          node "$W/base/.github/scripts/outside-guard.mjs" pr "$W/api/pr.json" "$W/api/files.json" "$W/api/tree.json" \
+          fail() { echo "READ-JOB: $1; no receipt"; exit 1; }
+          # THE ONE ENTRY OF THE HEAD (30 Nov): no recursive read of the head's tree through the API (it is cut short at 100,000
+          # entries and was capped at 20,000,000 bytes, so a large tree refused every run). The one path, taken from the file list
+          # only when it holds exactly one entry of the outside folder's shape (else the listing stays empty and the guard refuses),
+          # is listed from a fetch of the head commit by its 40-character id: its trees only, into a fresh folder that is never
+          # checked out, built or run. ls-tree -l fetches that one blob's size from the same remote; a fetch or a listing that
+          # fails ends the step, with no other read to fall back on. The path reaches git as an argument after --, literally.
+          # HEAD ENTRY BEGIN (the same text in both jobs; tests/head-entry.test.sh runs it)
+          name=$(jq -r 'if type == "array" and length == 1 and (.[0].filename | type) == "string" and (.[0].filename | test("\\Alean/PEqualNP/Outside/[A-Za-z0-9_]+\\.lean\\z")) then .[0].filename else "" end' "$W/api/files.json")
+          [[ "$name" =~ ^lean/PEqualNP/Outside/[A-Za-z0-9_]+\.lean$ ]] || name=
+          : > "$W/api/entry.lstree"
+          if [ -n "$name" ]; then
+            [ ! -e "$W/head" ] || fail "the folder for the head commit already exists"
+            git init -q "$W/head"
+            git -C "$W/head" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+            GIT_TERMINAL_PROMPT=0 git -C "$W/head" fetch -q --no-tags --depth 1 --filter=blob:none origin "$head" \
+              || fail "the head commit could not be fetched"
+            GIT_TERMINAL_PROMPT=0 git -C "$W/head" --literal-pathspecs ls-tree --full-tree -l -z "$head" -- "$name" > "$W/api/entry.lstree" \
+              || fail "the head commit could not be listed"
+            rm -rf "$W/head"
+          fi
+          # HEAD ENTRY END
+          node "$W/base/.github/scripts/outside-guard.mjs" pr "$W/api/pr.json" "$W/api/files.json" "$W/api/entry.lstree" \
             "$GITHUB_REPOSITORY" "$DEFAULT_BRANCH" "$W/in" > "$W/api/guard.out" 2>&1 \
             && [ "$(tail -n 1 "$W/api/guard.out")" = "GUARD OK: pr" ] \
             || { echo "READ-JOB: the pull request did not pass the guard; no receipt"; exit 1; }

@@ -3,7 +3,9 @@
 // is built. Plain node, no dependencies. Every value this script hands back to the shell has
 // passed a strict pattern, so the shell never sees free text from a pull request.
 //
-//   node outside-guard.mjs pr <pr.json> <files.json> <tree.json> <repo> <default branch> <out dir>
+//   node outside-guard.mjs pr <pr.json> <files.json> <entry listing> <repo> <default branch> <out dir>
+//       (<entry listing>: the raw output of `git ls-tree --full-tree -l -z <head> -- <the one path>` on a trees-only
+//        fetch of the head commit, read strictly by parseLsTree; empty when the path is not in the tree)
 //   node outside-guard.mjs gap <gaps.json> <gap id> <file path> <out dir> [check|refute|reduce]
 //       (for a VALUE STEP the statement written is the desk's template with the file name's k put in)
 //   node outside-guard.mjs gap-of-file <gaps.json> <file path> <out dir>
@@ -98,6 +100,34 @@ const refuseAll = (problems) => {
 };
 const json = (path) => { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return refuse(`${path} is not JSON`); } };
 const moduleOf = (file) => file.slice('lean/'.length, -'.lean'.length).split('/').join('.');
+
+// THE ONE ENTRY OF THE HEAD COMMIT (30 Nov): the workflows no longer read the whole tree of the head through the API
+// (a recursive read is cut short at 100,000 entries and the download was capped at 20,000,000 bytes, so a large enough
+// tree refused every run). They fetch the head commit's trees only (git fetch --depth 1 --filter=blob:none, by its
+// 40-character id) and list the ONE path: `git ls-tree --full-tree -l -z <head> -- <path>`. This reads that listing
+// STRICTLY: records ended by NUL, each `<6 octal digits> <blob|tree|commit> <40 hex> <size, right-aligned, or -><TAB><path>`.
+// Any record of another shape, or bytes after the last NUL, refuses the run; an empty listing is no entry at all
+// (checkPr then refuses: not in the tree). The entries take the API's shape, so checkPr judges them as before.
+export const MAX_LISTING = 65536;
+const LS_TREE_RE = /^([0-7]{6}) (blob|tree|commit) ([0-9a-f]{40}) +(0|[1-9][0-9]{0,15}|-)\t([^\0]+)$/;
+const LISTING_SAY = 'the listing of the head commit is not in the form git ls-tree -l -z gives; nothing was judged';
+export function parseLsTree(text) {
+  if (typeof text !== 'string' || text.length > MAX_LISTING) refuse(LISTING_SAY);
+  if (text === '') return [];
+  if (!text.endsWith('\0')) refuse(LISTING_SAY);
+  return text.slice(0, -1).split('\0').map((rec) => {
+    const m = LS_TREE_RE.exec(rec);
+    if (!m) refuse(LISTING_SAY);
+    const [, mode, type, sha, size, path] = m;
+    return { path, type, mode, sha, size: size === '-' ? null : Number(size) };
+  });
+}
+const listing = (path) => {
+  let raw; try { raw = readFileSync(path); } catch { return refuse('the listing of the head commit could not be read; nothing was judged'); }
+  if (raw.length > MAX_LISTING) refuse(LISTING_SAY);
+  let text; try { text = new TextDecoder('utf-8', { fatal: true }).decode(raw); } catch { return refuse(LISTING_SAY); }
+  return { tree: parseLsTree(text), truncated: false };
+};
 
 // The pull request must add exactly one file, the allowed kind, as a plain file, and nothing else.
 // Read from the API's own answers: the pull request, its file list, the tree of its head commit.
@@ -668,7 +698,7 @@ const put = (dir, name, value) => writeFileSync(join(dir, name), value);
 const main = () => {
   const [cmd, ...a] = process.argv.slice(2);
   if (cmd === 'pr' && a.length === 6) {
-    const r = checkPr(json(a[0]), json(a[1]), json(a[2]), a[3], a[4]);
+    const r = checkPr(json(a[0]), json(a[1]), listing(a[2]), a[3], a[4]);
     for (const [k, v] of Object.entries(r)) put(a[5], `pr.${k}`, `${v}\n`);
   } else if ((cmd === 'gap' && (a.length === 4 || a.length === 5)) || (cmd === 'gap-of-file' && a.length === 3)) {
     const byId = cmd === 'gap';
