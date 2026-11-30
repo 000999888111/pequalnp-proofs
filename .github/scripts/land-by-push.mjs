@@ -71,6 +71,11 @@ export class OwnMessage extends LeftOut {}
 // as on main. The our-commit path stays in the code and comes on with the driver cut that closes and records such a PR.
 export const OUR_COMMIT = false;
 let ourCommit = OUR_COMMIT;
+// THE SWITCH (OUR-COMMIT-SWITCH, 30 Nov): the default stays OFF. The workflow passes LAND_OUR_COMMIT from the repository
+// variable of that name; exactly '1' turns the our-commit path on in production, anything else (unset, '0', 'true') leaves
+// it off. The variable is set only in the same window as the driver cut that reads the 'by our commit' lines, closes such a
+// pull request with its verdict and records it exactly once; unsetting it is the rollback, with no push.
+export const ourCommitSwitch = () => process.env.LAND_OUR_COMMIT === '1';
 // pnp-red's live cap (grant of 6b0dcab2, condition a): at most this many heads land in one push until a run of 300 to 500
 // parents is measured on GitHub with every PR shown merged. A head past the cap is left out and goes back to the landers.
 export const MAX_PARENTS = 100;
@@ -480,7 +485,7 @@ export function remoteRejected(out) {
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 export function run({ dir, remote, listJson, extraNames, auth, parentsOf, parentsOfMany, log = console.log, beforePush = () => {}, maxTries = MAX_TRIES, totalMs = TOTAL_MS, waitMs = () => 500 + Math.floor(Math.random() * 2500), retryRemoteRejected = RETRY_REMOTE_REJECTED_IF_MAIN_MOVED, shape = SHAPE, testTamper, ourCommit: allowOurs = OUR_COMMIT }) {
   if (!SHAPES.includes(shape)) throw new Error('no such shape of landing');
-  ourCommit = allowOurs === true && process.env.LAND_TEST_FILE_TRANSPORT === '1' ? true : OUR_COMMIT;   // on only in the suite until the driver cut
+  ourCommit = (allowOurs === true && process.env.LAND_TEST_FILE_TRANSPORT === '1') || ourCommitSwitch() ? true : OUR_COMMIT;   // the suite, or the switch
   const list = parseList(listJson);
   // The octopus keeps, across attempts, what never reads main's tip: the fetched heads and checkOwn's verdicts.
   const memo = shape === 'chain' ? undefined : { fetched: new Map(), own: new Map() };

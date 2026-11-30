@@ -72,6 +72,8 @@ jobs:
           LAND_APP_ID: ${{ secrets.LAND_APP_ID }}
           LAND_APP_KEY: ${{ secrets.LAND_APP_KEY }}
           LAND_REMOTE: https://github.com/${{ github.repository }}.git
+          # '1' only in the window of the driver cut that reads 'by our commit' lines (OUR-COMMIT-SWITCH); unset = off
+          LAND_OUR_COMMIT: ${{ vars.LAND_OUR_COMMIT }}
         shell: bash
         run: |
           # pipefail: a FAULT (exit 3) of the script must fail the job, not be lost in the pipe (red team, 20:13Z).

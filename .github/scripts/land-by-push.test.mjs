@@ -624,6 +624,38 @@ test('option a: ourCommit: true is honoured only in the suite (file transport); 
   process.env.LAND_TEST_FILE_TRANSPORT = '1';
   assert.equal(prod(w, [multi], { ourCommit: true }).res[0].ours, 'the commit message is more than one line');
 });
+test('the switch: LAND_OUR_COMMIT exactly 1 turns the our-commit path on in production; unset, 0 or true leave it off', () => {
+  const saved = process.env.LAND_OUR_COMMIT;
+  try {
+    for (const v of [undefined, '0', 'true', ' 1', '']) {
+      if (v === undefined) delete process.env.LAND_OUR_COMMIT; else process.env.LAND_OUR_COMMIT = v;
+      const w = world(); const good = stepOf(w); const multi = stepOf(w, add('Prove a step\n\nCo-authored-by: X <x@y.z>'));
+      const { res, main } = prod(w, [good, multi]);
+      assert.equal(why(res, multi.pr), 'the commit message is more than one line', `value ${JSON.stringify(v)}`);
+      assert.equal(g(w.root, ['--git-dir', w.remote, 'ls-tree', '--name-only', main, '--', multi.path]), '');
+      assert.equal(why(res, good.pr), 'landed');
+    }
+    process.env.LAND_OUR_COMMIT = '1';
+    const w = world(); const before = g(w.root, ['--git-dir', w.remote, 'rev-parse', 'main']);
+    const good = stepOf(w); const multi = stepOf(w, add('Prove a step\n\nCo-authored-by: X <x@y.z>'));
+    const { res, lines, main } = prod(w, [good, multi]);
+    assert.equal(res.find((r) => r.pr === multi.pr).ours, 'the commit message is more than one line');
+    assert.ok(lines.includes(`in the chain #${multi.pr} by our commit`), lines.join('\n'));
+    assert.ok(lines.includes(`landed #${multi.pr} by our commit: its pull request stays open`), lines.join('\n'));
+    assert.ok(lines.includes(`landed #${good.pr}`));
+    assert.notEqual(g(w.root, ['--git-dir', w.remote, 'ls-tree', '--name-only', main, '--', multi.path]), '');
+    assert.throws(() => g(w.root, ['--git-dir', w.remote, 'merge-base', '--is-ancestor', multi.head, main]));
+    assert.ok(g(w.root, ['--git-dir', w.remote, 'merge-base', '--is-ancestor', good.head, main]) === '');
+    assert.ok(g(w.root, ['--git-dir', w.remote, 'merge-base', '--is-ancestor', before, main]) === '');
+  } finally { if (saved === undefined) delete process.env.LAND_OUR_COMMIT; else process.env.LAND_OUR_COMMIT = saved; }
+});
+test('the switch: the workflow passes LAND_OUR_COMMIT from the repository variable to the landing step only', () => {
+  const yml = readFileSync(new URL('../workflows/land-by-push.yml', import.meta.url), 'utf8');
+  assert.equal((yml.match(/LAND_OUR_COMMIT:/g) || []).length, 1);
+  assert.match(yml, /\n          LAND_OUR_COMMIT: \$\{\{ vars\.LAND_OUR_COMMIT \}\}\n/);
+  const step = yml.split('      - name: ').find((s) => s.startsWith('Land the heads of the one allowed shape'));
+  assert.ok(step && step.includes('LAND_OUR_COMMIT: ${{ vars.LAND_OUR_COMMIT }}'));
+});
 test('condition c: a folder on main at an entry path, or an entry under another entry path, leaves THAT entry out; the batch lands', () => {
   const w = world();
   const e = stepOf(w), good = stepOf(w);
