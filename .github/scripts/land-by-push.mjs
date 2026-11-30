@@ -76,9 +76,11 @@ let ourCommit = OUR_COMMIT;
 // it off. The variable is set only in the same window as the driver cut that reads the 'by our commit' lines, closes such a
 // pull request with its verdict and records it exactly once; unsetting it is the rollback, with no push.
 export const ourCommitSwitch = () => process.env.LAND_OUR_COMMIT === '1';
-// pnp-red's live cap (grant of 6b0dcab2, condition a): at most this many heads land in one push until a run of 300 to 500
-// parents is measured on GitHub with every PR shown merged. A head past the cap is left out and goes back to the landers.
-export const MAX_PARENTS = 100;
+// pnp-red's live cap (grant of 6b0dcab2, condition a): at most this many heads land in one push. It was 100 until the first
+// octopus read back clean on GitHub (run 46500950265, 30 Nov 20:05Z: 50 of 50 MERGED, the tree exactly the landed files);
+// 300 is the run of 300 to 500 parents that condition asks to be measured, read back the same way before anything larger
+// (CAP-300, og-comms-oncall's ruling of 20:16Z). A head past the cap is left out and goes back to the landers.
+export const MAX_PARENTS = 300;
 const out = (why) => { throw new LeftOut(why); };
 const msgOut = (why) => { throw new OwnMessage(why); };
 

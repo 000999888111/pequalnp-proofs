@@ -667,6 +667,11 @@ test('condition c: a folder on main at an entry path, or an entry under another 
   assert.match(why(res, e.pr), /the path already exists on main|clashes/);
   assert.equal(why(res, good.pr), 'landed');
 });
+test('CAP-300: the cap is 300 heads a push, and the workflow still takes a list of up to 500 entries', () => {
+  assert.equal(MAX_PARENTS, 300);
+  const yml = readFileSync(new URL('../workflows/land-by-push.yml', import.meta.url), 'utf8');
+  assert.match(yml, /1 to 500 entries/);
+});
 test(`condition a: at most MAX_PARENTS (${MAX_PARENTS}) heads land in one push; the rest are left out and go back`, () => {
   const w = world(); const list = Array.from({ length: MAX_PARENTS + 2 }, () => stepOf(w));
   const { res, lines, main } = prod(w, list);
