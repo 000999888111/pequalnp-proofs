@@ -13,7 +13,7 @@
 //   node base-verify.mjs manifest <key> <out file> <root>...
 //       Writes the MANIFEST of the folders to be saved: a header naming the key and the roots, then one line per
 //       entry, sorted by path bytes: `d <mode> - - <path>` or `f <mode> <size> <sha256> <path>` (path as JSON).
-//       Refused (exit 1, nothing written): a symlink, a device, pipe or socket, a name with a control character or a
+//       Refused (exit 1, nothing written): a symlink that is absolute or leaves its root, a device, pipe or socket, a name with a control character or a
 //       backslash, a set-id or sticky bit, a group- or world-writable entry, an entry another account owns.
 //   node base-verify.mjs verify <key> <manifest> <root>...
 //       Lists the restored roots exactly as `manifest` does and compares the text BYTE FOR BYTE with the manifest,
@@ -84,31 +84,53 @@ export const keyOf = (material) => `pnp-base-v1-${createHash('sha256').update(ma
 // Every entry under the roots (the roots themselves included), sorted by path bytes. strict: the manifest's rules.
 function walk(roots, { strict, exclude = [] }) {
   const out = []; const ex = new Set(exclude); const uid = process.getuid?.();
-  const visit = (p) => {
+  const visit = (p, root) => {
     if (ex.has(p)) return;
     if (BAD_NAME.test(p)) no(`a name with a control character or a backslash under ${JSON.stringify(roots[0]).slice(0, 200)}`);
     let st; try { st = lstatSync(p); } catch { no(`missing: ${JSON.stringify(p).slice(0, 300)}`); }
     const mode = (st.mode & 0o7777).toString(8).padStart(4, '0');
+    if (strict && uid !== undefined && st.uid !== uid) no(`owned by another account: ${JSON.stringify(p).slice(0, 300)}`);
+    if (st.isSymbolicLink()) {
+      // A SYMLINK (the Lean toolchain ships them, e.g. lib/libLLVM.so -> libLLVM-23.so; prepare runs of 30 Nov) is kept
+      // by the manifest's rules only when ALL hold (og-validate and pnp red, 30 Nov): it is not a root; its target, read
+      // as RAW BYTES, is valid UTF-8 with no control character or backslash, so the recorded text is the exact target;
+      // the target is RELATIVE; and the link's PHYSICAL resolution (the C library's realpath, which follows every link
+      // in the chain as the kernel does; Node's own realpath and path.resolve are lexical about '..') lies inside the
+      // root's own canonical path. A target that does not resolve (missing, or a loop) is refused. The recorded target
+      // is compared byte for byte by verify. Its own mode means nothing for a link (Linux reports 0777): '----'.
+      let link;
+      if (strict) {
+        if (p === root) no(`a root is a symlink: ${JSON.stringify(p).slice(0, 300)}`);
+        const raw = readlinkSync(p, { encoding: 'buffer' });
+        link = raw.toString('utf8');
+        if (!Buffer.from(link, 'utf8').equals(raw)) no(`a symlink whose target is not UTF-8: ${JSON.stringify(p).slice(0, 300)}`);
+        if (link.startsWith('/') || BAD_NAME.test(link)) no(`a symlink whose target is absolute or malformed: ${JSON.stringify(p).slice(0, 300)}`);
+        let real, realRoot;
+        try { real = realpathSync.native(p); realRoot = realpathSync.native(root); }
+        catch { no(`a symlink whose target does not resolve (missing, or a loop): ${JSON.stringify(p).slice(0, 300)}`); }
+        if (!(real === realRoot || real.startsWith(realRoot + '/'))) no(`a symlink that points outside its root: ${JSON.stringify(p).slice(0, 300)}`);
+      } else {
+        link = readlinkSync(p);   // the snapshot's listing, as before (it compares two listings and judges nothing alone)
+      }
+      out.push({ p, t: 'l', mode: '----', size: '-', link });
+      return;
+    }
     if (strict) {
       if (st.mode & 0o7000) no(`a set-id or sticky bit (${mode}): ${JSON.stringify(p).slice(0, 300)}`);
       if (st.mode & 0o022) no(`writable by group or others (${mode}): ${JSON.stringify(p).slice(0, 300)}`);
-      if (uid !== undefined && st.uid !== uid) no(`owned by another account: ${JSON.stringify(p).slice(0, 300)}`);
     }
-    if (st.isSymbolicLink()) {
-      if (strict) no(`a symlink: ${JSON.stringify(p).slice(0, 300)}`);
-      out.push({ p, t: 'l', mode, size: '-', link: readlinkSync(p) });
-    } else if (st.isDirectory()) {
+    if (st.isDirectory()) {
       out.push({ p, t: 'd', mode, size: '-' });
       for (const n of readdirSync(p, { encoding: 'buffer' })) {
         const s = n.toString('utf8');
         if (!Buffer.from(s, 'utf8').equals(n)) no(`a name that is not UTF-8 under ${JSON.stringify(p).slice(0, 300)}`);
-        visit(join(p, s));
+        visit(join(p, s), root);
       }
     } else if (st.isFile()) {
       out.push({ p, t: 'f', mode, size: String(st.size) });
     } else no(`not a file or a folder: ${JSON.stringify(p).slice(0, 300)}`);
   };
-  for (const r of roots) visit(r);
+  for (const r of roots) visit(r, r);
   out.sort((a, b) => Buffer.compare(Buffer.from(a.p), Buffer.from(b.p)));
   return out;
 }

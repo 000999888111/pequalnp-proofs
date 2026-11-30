@@ -1,7 +1,7 @@
 # THE PREPARED BASE (stage 2 of the judge's speed plan). Run ONLY on the default branch, with no input from any pull
 # request and no outside code in its tree: it installs the pinned toolchain and builds checklemma, Mathlib and the
 # definitions root exactly as authoritative.yml's cold steps do, at the same absolute folder W=/opt/pnp, writes a
-# MANIFEST (path, mode, size, sha256 of every file under the saved folders; a symlink refuses the save), and saves the
+# MANIFEST (path, mode, size, sha256 of every file under the saved folders; a symlink only if relative and inside its root), and saves the
 # two folders and the manifest to the Actions cache under a key that names the runner, the pinned elan and the git
 # entry of every base file that build reads (.github/scripts/base-verify.mjs key). authoritative.yml's check job
 # RESTORES that entry by the exact key only, re-hashes every restored file against the manifest, and runs its own

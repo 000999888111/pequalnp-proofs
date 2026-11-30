@@ -214,6 +214,38 @@ OTHERKEY=pnp-base-v1-$(printf 'another' | shasum -a 256 | cut -d' ' -f1)
 expect_no "a manifest that is not the key's (verified with another key)" "$OTHERKEY"
 mv "$M" "$T/m.keep"; expect_no "no manifest restored" "$KEY"; mv "$T/m.keep" "$M"
 out=$(vrun "$KEY"); case "$out" in "BASE VERIFIED: "*) ok "after every spoil was undone, verify passes again" ;; *) bad "the fixture did not come back: $out" ;; esac
+# SYMLINKS (the Lean toolchain ships them; prepare-base run 46433062805, 13:59Z): a RELATIVE link that stays inside its
+# root is kept with its target; another target, or a link that climbs out of its root, is refused.
+ln -s lake "$R1/toolchains/tc/bin/lake-link"
+out=$(node "$BV" manifest "$KEY" "$M" "$R1" "$R2" 2>&1); [ $? -eq 0 ] && grep -q '^l ---- - "lake" ' "$M" && ok "a relative symlink inside its root is kept, with its target ($out)" || bad "a relative in-root symlink was refused: $out"
+out=$(vrun "$KEY"); case "$out" in "BASE VERIFIED: "*) ok "  and verify passes with it" ;; *) bad "  verify with an in-root symlink: $out" ;; esac
+rm "$R1/toolchains/tc/bin/lake-link"; ln -s ../../../bin/elan "$R1/toolchains/tc/bin/lake-link"; expect_no "the same symlink retargeted (still inside the root)" "$KEY"
+printf "outside\n" > "$T/w/outside.txt"; rm "$R1/toolchains/tc/bin/lake-link"; ln -s ../../../../outside.txt "$R1/toolchains/tc/bin/lake-link"   # elan/toolchains/tc/bin -> 4 up is W, outside the root
+out=$(node "$BV" manifest "$KEY" "$T/m-esc" "$R1" "$R2" 2>&1); [ $? -ne 0 ] && [ ! -e "$T/m-esc" ] && printf '%s' "$out" | grep -q 'points outside its root' && ok "a relative symlink that climbs out of its root is refused ($(printf '%s' "$out" | cut -c1-70))" || bad "an escaping symlink was not refused: $out"
+rm "$R1/toolchains/tc/bin/lake-link"; ln -s lake "$R1/toolchains/tc/bin/lake-link"
+out=$(vrun "$KEY"); case "$out" in "BASE VERIFIED: "*) ok "  and with the original link put back, verify passes again" ;; *) bad "  the in-root link did not come back: $out" ;; esac
+# A CHAIN that escapes as the kernel resolves it, though each lexical resolve stays inside (pnp red's case).
+mkdir -p "$R1/chain/a"; ln -s .. "$R1/chain/a/s"; ln -s a/s/../.. "$R1/chain/x"
+out=$(node "$BV" manifest "$KEY" "$T/m-chain" "$R1" "$R2" 2>&1); [ $? -ne 0 ] && [ ! -e "$T/m-chain" ] && printf '%s' "$out" | grep -q 'points outside its root' \
+  && ok "a chain of links that escapes only as the kernel resolves it is refused ($(printf '%s' "$out" | cut -c1-60))" || bad "the escaping chain was kept: $out"
+rm -rf "$R1/chain"
+ln -s no-such-file "$R1/toolchains/tc/bin/dangling"
+out=$(node "$BV" manifest "$KEY" "$T/m-dang" "$R1" "$R2" 2>&1); [ $? -ne 0 ] && printf '%s' "$out" | grep -q 'does not resolve' && ok "a link whose target does not exist is refused" || bad "a dangling link was kept: $out"
+rm "$R1/toolchains/tc/bin/dangling"
+out=$(vrun "$KEY"); case "$out" in "BASE VERIFIED: "*) ok "  the fixture is whole again" ;; *) bad "  the fixture did not come back after the chain cases: $out" ;; esac
+# A loop of two links: refused, never followed forever.
+ln -s loop-b "$R1/toolchains/tc/bin/loop-a"; ln -s loop-a "$R1/toolchains/tc/bin/loop-b"
+out=$(node "$BV" manifest "$KEY" "$T/m-loop" "$R1" "$R2" 2>&1); [ $? -ne 0 ] && printf '%s' "$out" | grep -q 'does not resolve' && ok "a loop of two links is refused" || bad "a loop of links was kept: $out"
+rm "$R1/toolchains/tc/bin/loop-a" "$R1/toolchains/tc/bin/loop-b"
+# A target that is not UTF-8 (raw bytes), when the filesystem lets one be made.
+if ln -s "$(printf 'lib\377')" "$R1/toolchains/tc/bin/bad-utf8" 2>/dev/null; then
+  out=$(node "$BV" manifest "$KEY" "$T/m-utf8" "$R1" "$R2" 2>&1); [ $? -ne 0 ] && printf '%s' "$out" | grep -qE 'not UTF-8|does not resolve' && ok "a link whose target bytes are not UTF-8 is refused ($(printf '%s' "$out" | cut -c18-60))" || bad "a non-UTF-8 link target was kept: $out"
+  rm "$R1/toolchains/tc/bin/bad-utf8"
+else ok "a link with a non-UTF-8 target cannot be made on this filesystem: case not run here"; fi
+# THE CASE THAT FAILED ON THE RUNNER: a library link of the toolchain (lib/libLLVM.so -> libLLVM-23.so) is kept and verifies.
+mkdir -p "$R1/toolchains/tc/lib"; printf 'llvm\n' > "$R1/toolchains/tc/lib/libLLVM-23.so"; ln -s libLLVM-23.so "$R1/toolchains/tc/lib/libLLVM.so"
+out=$(node "$BV" manifest "$KEY" "$M" "$R1" "$R2" 2>&1); [ $? -eq 0 ] && grep -q '^l ---- - "libLLVM-23.so" ' "$M" && ok "the toolchain's library link (libLLVM.so -> libLLVM-23.so) is kept ($out)" || bad "the library link was refused: $out"
+out=$(vrun "$KEY"); case "$out" in "BASE VERIFIED: "*) ok "  and verifies" ;; *) bad "  the library link does not verify: $out" ;; esac
 # the snapshot: a restore that writes outside the saved folders
 node "$BV" snapshot "$T/s1" "$T/w" "$R1" "$R2" "$M" >/dev/null 2>&1
 cp -p "$B/tools/build.sh" "$T/build.sh.keep"
