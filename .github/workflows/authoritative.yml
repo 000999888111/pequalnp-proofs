@@ -62,8 +62,10 @@ jobs:
     # request cannot set a variable, and this workflow is only ever started from the base repository.
     # Only a label on the list below is taken: a mistyped or self-hosted label falls back to the standard runner.
     # The pool input, sent only by the project's own dispatch, may name ONE label of the fixed list (or "standard");
+    # pnp-gcp (R-250, SHADOW ONLY): the org runner group restricted to this workflow at main; only the per-run list names it, never
+    # the CHECK_RUNNER list, so no variable can send every run there; the intake counts no verdict from a pnp-gcp run.
     # anything else falls to the repository variable if it is on the list, and otherwise to the standard runner.
-    runs-on: ${{ contains(fromJSON('["pnp-4core","pnp-8core","pnp-2core"]'), inputs.pool) && inputs.pool || (inputs.pool != 'standard' && contains(fromJSON('["pnp-4core","pnp-8core","pnp-2core"]'), vars.CHECK_RUNNER) && vars.CHECK_RUNNER || 'ubuntu-24.04') }}
+    runs-on: ${{ contains(fromJSON('["pnp-4core","pnp-8core","pnp-2core","pnp-gcp"]'), inputs.pool) && inputs.pool || (inputs.pool != 'standard' && contains(fromJSON('["pnp-4core","pnp-8core","pnp-2core"]'), vars.CHECK_RUNNER) && vars.CHECK_RUNNER || 'ubuntu-24.04') }}
     timeout-minutes: 150
     # THE CHECK RECORD (27 Nov, red team 14:20Z/14:21Z): one bounded line the verdict step writes ONLY on ACCEPTED, from
     # values this job validated or computed before the outside step (the read job takes it through needs, bound by
