@@ -86,6 +86,11 @@ export const ourCommitSwitch = () => process.env.LAND_OUR_COMMIT === '1';
 // 300 is the run of 300 to 500 parents that condition asks to be measured, read back the same way before anything larger
 // (CAP-300, og-comms-oncall's ruling of 20:16Z). A head past the cap is left out and goes back to the landers.
 export const MAX_PARENTS = 300;
+// THE TIMES (LAND-TIMES, 30 Nov): one line per phase and per fetch chunk on STDERR, seconds since run() began, so a slow run
+// shows where its time goes while it runs (the 300 batch of 21:12Z was cancelled after 8 minutes with no line printed). STDERR
+// only: the workflow tees STDOUT alone, so the driver's lines and the fixed last line 'LAND OK' are untouched. Our own text only.
+let T0 = Date.now();
+export const stamp = (what) => { try { process.stderr.write(`time ${((Date.now() - T0) / 1000).toFixed(1)} s: ${what}\n`); } catch { /* never fails a run */ } };
 const out = (why) => { throw new LeftOut(why); };
 const msgOut = (why) => { throw new OwnMessage(why); };
 
@@ -438,14 +443,17 @@ export function readHeads(git, list, tip0, parents, memo) {
     return m ? m[1] : null;
   };
   const fetchBlobs = (bs, timeout) => bs.length === 0 || git.ok(['fetch', '-q', '--no-tags', '--no-recurse-submodules', '--no-filter', '--no-write-fetch-head', 'origin', ...new Set(bs)], { timeout });
+  stamp(`${get.length} heads to fetch in ${Math.ceil(get.length / FETCH_CHUNK)} chunks of at most ${FETCH_CHUNK}`);
   for (let i = 0; i < get.length; i += FETCH_CHUNK) {
     // MAIN AS COMMITS ONLY: the tree of each head's parent (shown on main above) first, the chunk in one call and, if
     // that fails, one by one under the 30-second bound; a head whose parent's tree cannot be fetched is left out as slow.
     const all = get.slice(i, i + FETCH_CHUNK);
     const okTrees = fetchTrees(git, all.map((e) => parents[e.head][0]), 30000 + 4000 * all.length);
     const part = all.filter((e) => okTrees || fetchTrees(git, [parents[e.head][0]], 30000) || ((heads[e.pr] = 'too large or too slow'), false));
+    stamp(`chunk ${i / FETCH_CHUNK + 1}: parent trees of ${all.length} heads ${okTrees ? 'in one call' : 'one by one'}`);
     if (!part.length) continue;
     const okAll = fetch(part, 30000 + 4000 * part.length);
+    stamp(`chunk ${i / FETCH_CHUNK + 1}: ${part.length} heads ${okAll ? 'in one call' : 'one by one'}`);
     const got = [];
     for (const e of part) {
       if (okAll || fetch([e], 30000)) { heads[e.pr] = git(['rev-parse', `refs/land/pr/${e.pr}`]); if (heads[e.pr] === e.head) got.push(e); }
@@ -453,6 +461,7 @@ export function readHeads(git, list, tip0, parents, memo) {
     }
     const blob = Object.fromEntries(got.map((e) => [e.pr, git.ok(['rev-parse', `${e.head}^1`]) ? added(e) : null]));
     const okBlobs = fetchBlobs(got.map((e) => blob[e.pr]).filter(Boolean), 30000 + 4000 * got.length);
+    stamp(`chunk ${i / FETCH_CHUNK + 1}: files of ${got.length} heads ${okBlobs ? 'in one call' : 'one by one'}`);
     for (const e of got) {
       if (blob[e.pr] && !okBlobs && !fetchBlobs([blob[e.pr]], 30000)) { heads[e.pr] = 'too large or too slow'; continue; }
       if (git.ok(['rev-parse', `${e.head}^1`])) {
@@ -531,7 +540,9 @@ export function run({ dir, remote, listJson, extraNames, auth, parentsOf, parent
     if (!fetchTrees(git, [tip], 120000)) throw new Error("main's tree could not be fetched: nothing landed");
     return tip;
   };
+  T0 = Date.now(); stamp(`run: ${list.length} entries, shape ${shape}`);
   let tip0 = fetchMain();
+  stamp(`main fetched as commits, and its tip tree (${tip0.slice(0, 10)})`);
   const began = Date.now(); let remoteRetries = 0;
   // A head is fetched only after its parent, read through the API, is shown to be on main: such a head brings one
   // commit, its trees and one file. A fetch that fails or takes over 30 seconds leaves that entry out (red team, 20:13Z).
@@ -547,7 +558,9 @@ export function run({ dir, remote, listJson, extraNames, auth, parentsOf, parent
   for (let attempt = 1; ; attempt++) {
     if (attempt > 1) tip0 = fetchMain();   // a fresh main, then every head and every check again, from the start
     readParents();
+    stamp(`attempt ${attempt}: parents read`);
     const heads = readHeads(git, list, tip0, parents, memo);
+    stamp(`attempt ${attempt}: heads read`);
     let { tip, results } = memo ? buildOctopus(git, list, heads, tip0, names, memo, dir) : buildChain(git, list, heads, tip0, names);
     // A refusal after this point carries every row, none landed, each saying so (ogchecker-1's case 7).
     const refused = (msg) => { const e = new Error(msg); e.results = results.map((r) => ({ pr: r.pr, landed: false, why: r.landed ? `the push was refused: ${msg}` : r.why })); return e; };
@@ -561,10 +574,12 @@ export function run({ dir, remote, listJson, extraNames, auth, parentsOf, parent
       if (JSON.stringify(want) !== JSON.stringify(got)) throw refused('the new main differs from the old by more than the landed files: nothing is pushed');
     }
     // Each entry's line is printed BEFORE the push, so a refused push still shows what was judged (rehearsal 1).
+    stamp(`attempt ${attempt}: built and checked`);
     log(report(results));
     if (!results.some((r) => r.landed)) { log(`attempt ${attempt}: tip ${tip0.slice(0, 10)}: nothing in the chain`); log('nothing to land: no push'); return results; }
     beforePush(attempt);
     const { out } = git.out(['push', '--porcelain', 'origin', `${tip}:refs/heads/main`]);
+    stamp(`attempt ${attempt}: push answered`);
     const st = pushStatus(out);
     log(`attempt ${attempt}: tip ${tip0.slice(0, 10)}: ${st === 'pushed' ? 'pushed' : st === 'fast-forward' ? 'refused, not a fast-forward' : 'refused, another kind'}`);
     if (st === 'pushed') { log('pushed: these heads are on main'); log(report(results.filter((r) => r.landed), true)); return results; }

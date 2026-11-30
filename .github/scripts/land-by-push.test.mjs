@@ -703,3 +703,16 @@ test('land-fast: main comes as commits only; the store holds the tip tree and ea
   assert.equal(rg(w, ['rev-parse', `${out.main}:${old.path}`]), old.blob);
   assert.equal(rg(w, ['rev-parse', `${out.main}:${fresh.path}`]), fresh.blob);
 });
+
+// LAND-TIMES: the run reports its phases on STDERR, never on STDOUT (the driver reads STDOUT only).
+test('land-times: phases go to stderr with seconds; stdout lines are unchanged', () => {
+  const w = world(); const a = unit(pr(w, add())), b = unit(pr(w, add()));
+  const errs = []; const orig = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (chunk, ...rest) => { errs.push(String(chunk)); return true; };
+  let out; try { out = octo(w, [a, b]); } finally { process.stderr.write = orig; }
+  assert.deepEqual(out.res, [{ pr: a.pr, landed: true }, { pr: b.pr, landed: true }]);
+  const t = errs.join('');
+  for (const re of [/^time [0-9]+\.[0-9] s: run: 2 entries, shape octopus$/m, /^time [0-9]+\.[0-9] s: main fetched as commits/m, /^time [0-9]+\.[0-9] s: attempt 1: parents read$/m,
+    /^time [0-9]+\.[0-9] s: 2 heads to fetch in 1 chunks/m, /^time [0-9]+\.[0-9] s: chunk 1: 2 heads in one call$/m, /^time [0-9]+\.[0-9] s: attempt 1: built and checked$/m, /^time [0-9]+\.[0-9] s: attempt 1: push answered$/m]) assert.match(t, re);
+  assert.doesNotMatch(out.text, /^time /m);
+});
