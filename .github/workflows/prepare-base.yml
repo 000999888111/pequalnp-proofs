@@ -139,6 +139,10 @@ jobs:
           KEY: ${{ steps.basekey.outputs.key }}
         run: |
           set -eu
+          # THE MODES THE CHECK JOB GIVES ITS TREE ANYWAY (its lock step: chmod -R a+rX,go-w "$W"), given here first:
+          # the toolchain installer leaves its folder writable by everyone (0777), which the manifest rightly refuses
+          # (first run, 30 Nov 13:43Z: "writable by group or others (0777): /opt/pnp/elan"). Nothing is made looser.
+          chmod -R a+rX,go-w "$W/elan" "$W/base/lean/.lake"
           node "$W/base/.github/scripts/base-verify.mjs" manifest "$KEY" "$W/pnp-base.manifest" "$W/elan" "$W/base/lean/.lake"
           node "$W/base/.github/scripts/base-verify.mjs" verify "$KEY" "$W/pnp-base.manifest" "$W/elan" "$W/base/lean/.lake"
           du -sh "$W/elan" "$W/base/lean/.lake" "$W/pnp-base.manifest"

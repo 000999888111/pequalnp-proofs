@@ -347,6 +347,18 @@ n_all=$(grep -cE '^ *(get\(\) \{ )?curl ' "$WF"); n_retry=$(grep -E '^ *(get\(\)
 for j in check read; do job_text "$WF" "$j" | grep -q "get() { curl -sSf --proto '=https' --max-redirs 0 --max-filesize 20000000 --retry 3 --retry-all-errors" \
   && ok "the $j job's get() retries" || bad "the $j job's get() does not retry"; done
 
+# (g) THE INSTALLER'S 0777 FOLDER (first prepare-base run, 13:43Z): the manifest refuses it; prepare-base normalises the
+#     modes first, exactly as the check job's lock step does to the same tree, and then the manifest passes.
+mstep=$(step_text "$PB" 'Write the manifest and check it')
+printf '%s\n' "$mstep" | grep -qxF '          chmod -R a+rX,go-w "$W/elan" "$W/base/lean/.lake"' \
+  && [ "$(printf '%s\n' "$mstep" | grep -nxF '          chmod -R a+rX,go-w "$W/elan" "$W/base/lean/.lake"' | cut -d: -f1)" -lt "$(printf '%s\n' "$mstep" | grep -n 'base-verify.mjs" manifest' | cut -d: -f1)" ] \
+  && ok "prepare-base normalises modes (a+rX,go-w) before it writes the manifest" || bad "prepare-base writes the manifest without normalising the installer's modes"
+grep -qF 'chmod -R a+rX,go-w "$W"' "$WF" && ok "  the same modes the check job's lock step gives its whole tree" || bad "  the check job's lock step chmod is not a+rX,go-w"
+chmod 777 "$R1"; out=$(node "$BV" manifest "$KEY" "$T/m777" "$R1" "$R2" 2>&1); rc=$?
+[ $rc -ne 0 ] && printf '%s' "$out" | grep -q 'writable by group or others (0777)' && ok "BEFORE: a 0777 toolchain folder is refused by the manifest, as on the runner" || bad "a 0777 folder was not refused: $out"
+chmod -R a+rX,go-w "$R1" "$R2"; out=$(node "$BV" manifest "$KEY" "$T/m777" "$R1" "$R2" 2>&1); rc=$?
+[ $rc -eq 0 ] && ok "AFTER: the same folders pass once the line has run ($out)" || bad "after the normalising line the manifest still refuses: $out"
+
 echo "prepared-base: $pass passed, $failed failed"
 times
 [ $failed -eq 0 ]
