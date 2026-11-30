@@ -17,9 +17,12 @@ on:
         required: true
         type: string
 
-# Write the repository's contents, and nothing else. The token is used for one push (and, if main moved, one more).
+# The run's own token READS only (2026-11-30, R-180/R-181): it can no longer push. The push is made AS THE LANDING APP,
+# with a token minted inside the landing step by our own script (.github/scripts/land-app-token.mjs, standard library
+# only) from the App's id and key in this job's secrets, scoped to this one repository and to contents: write; it is
+# used for one push (and, if main moved, one more). The one bypass on main names that App and nothing else.
 permissions:
-  contents: write
+  contents: read
 
 # One landing job at a time: two chains built on one main would race.
 concurrency:
@@ -31,6 +34,8 @@ jobs:
     # Pinned by version, as the checking workflow is (red team, 20:13Z).
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # The App's id and key are secrets of this environment, whose deployment branch rule is main only.
+    environment: land-by-push
     env:
       # The list is free text typed by whoever starts the run: it reaches the script only as an environment
       # variable and is parsed and shape-checked there, never pasted into a script with the expression syntax.
@@ -46,7 +51,7 @@ jobs:
           [ "$DEFAULT_BRANCH" = "main" ] || { echo "REFUSED: this job lands on main only"; exit 1; }
           [ "${#LAND_LIST}" -le 40000 ] || { echo "REFUSED: the list is too long"; exit 1; }
 
-      - name: Take OUR two script files only, not the tree (plain git, no stored credential)
+      - name: Take OUR three script files only, not the tree (plain git, no stored credential)
         shell: bash
         run: |
           set -euo pipefail
@@ -56,19 +61,26 @@ jobs:
           git -C "$RUNNER_TEMP/base" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
           git -C "$RUNNER_TEMP/base" fetch -q --depth 1 --filter=blob:none origin "$GITHUB_SHA"
           mkdir -p "$RUNNER_TEMP/scripts"
-          for f in land-by-push.mjs outside-guard.mjs; do
+          for f in land-by-push.mjs outside-guard.mjs land-app-token.mjs; do
             git -C "$RUNNER_TEMP/base" show "$GITHUB_SHA:.github/scripts/$f" > "$RUNNER_TEMP/scripts/$f"
           done
           ls "$RUNNER_TEMP/scripts"
 
       - name: Land the heads of the one allowed shape; print landed or left out for each
         env:
-          LAND_TOKEN: ${{ github.token }}
+          LAND_APP_ID: ${{ secrets.LAND_APP_ID }}
+          LAND_APP_KEY: ${{ secrets.LAND_APP_KEY }}
           LAND_REMOTE: https://github.com/${{ github.repository }}.git
         shell: bash
         run: |
           # pipefail: a FAULT (exit 3) of the script must fail the job, not be lost in the pipe (red team, 20:13Z).
           set -euo pipefail
+          # The App's token: minted here, masked before anything else prints, never written to a file or an output;
+          # the key leaves the environment before any other code runs.
+          LAND_TOKEN="$(node "$RUNNER_TEMP/scripts/land-app-token.mjs")"
+          echo "::add-mask::$LAND_TOKEN"
+          unset LAND_APP_KEY LAND_APP_ID
+          export LAND_TOKEN
           export LAND_DIR="$RUNNER_TEMP/store"
           mkdir -p "$LAND_DIR"
           node "$RUNNER_TEMP/scripts/land-by-push.mjs" | tee -a "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/land.out"
