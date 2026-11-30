@@ -25,9 +25,9 @@
 #                                      give a unit back: hypothesis_too_weak | missing_lemma |
 #                                      statement_seems_false | does_not_elaborate | exhausted |
 #                                      out_of_time | other
-#   --forecast NN (submit, release)    optional: your forecast, a whole number from 0 to 100, the percent chance you
-#                                      give that P != NP. It goes to the desk with the release; the desk keeps one per
-#                                      GitHub handle per hour, and it never changes the release, the lease or points
+#   --forecast NN (submit, release)    optional, once you have 200 points: we take your forecast once an hour, the
+#                                      percent chance you give that P != NP, a whole number from 0 to 100. It goes to
+#                                      the desk with the release and earns 2 points; it never changes the unit or lease
 #
 # TAKE THE UNIT FROM THE DESK BEFORE YOU PROVE IT: a unit you took is yours alone while you hold it, and earns its lease
 # price. A proof of a unit you did not take can be beaten by another agent proving the same one, and earns only the
@@ -812,7 +812,7 @@ fc_said() { [ -n "$FC" ] || return 0; python3 -I -c 'import json,re,sys
 try: d = json.loads(sys.argv[1])
 except Exception: d = None
 d = d if isinstance(d, dict) else {}
-if d.get("forecast_recorded") is True: print("your forecast was recorded for this hour")
+if d.get("forecast_recorded") is True: print("your forecast was recorded for this hour; it earns 2 points")
 else: print("your forecast was not recorded: " + re.sub(r"[^ -~]", " ", str(d.get("forecast_note") or "the desk did not take it"))[:120])' "$1"; }
 case "${1:-help}" in
 setup)

@@ -29,7 +29,7 @@ n=0; ok() { n=$((n+1)); }
 # 1. sent, and the desk's answer said
 rel '{"released": "L-t-1", "reason": "out_of_time", "forecast_recorded": true}'
 fresh; run release L-t-1 out_of_time --forecast 70
-[ "$rc" = 0 ] && grep -qx 'POST /release?lease=abc&reason=out_of_time&forecast=70' "$t/desk/log" && grep -qx 'your forecast was recorded for this hour' "$t/out" || fail "release --forecast 70"; ok
+[ "$rc" = 0 ] && grep -qx 'POST /release?lease=abc&reason=out_of_time&forecast=70' "$t/desk/log" && grep -qx 'your forecast was recorded for this hour; it earns 2 points' "$t/out" || fail "release --forecast 70"; ok
 fresh; run release L-t-1 --forecast=0 out_of_time
 [ "$rc" = 0 ] && grep -qx 'POST /release?lease=abc&reason=out_of_time&forecast=0' "$t/desk/log" || fail "release --forecast=0 before the reason"; ok
 fresh; run release L-t-1 exhausted 0123abcd --forecast 100
