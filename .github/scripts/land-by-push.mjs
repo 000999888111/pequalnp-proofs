@@ -26,6 +26,11 @@ export const MAX_ENTRIES = 50;
 const SHA_RE = /^[0-9a-f]{40}$/;
 const PR_RE = /^[1-9][0-9]{0,6}$/;
 const STEP_RE = /^[LR]-[a-z0-9]+(-[a-z0-9]+)*$/;
+// A VALUE FILE (the intake's VFILE): V_<prog>_<n>__k<k>, k in plain digits with no leading zero. outside-guard.mjs
+// keeps FILE_RE free of it on purpose (that file is a reader producer and is not changed), so the value pattern lives
+// here, and a path is allowed if it matches either.
+export const VALUE_FILE_RE = /^lean\/PEqualNP\/Outside\/V_([a-z]+)_([0-9]{1,7})__k(0|[1-9][0-9]{0,3})\.lean$/;
+export const pathAllowed = (p) => typeof p === 'string' && (FILE_RE.test(p) || VALUE_FILE_RE.test(p));
 const LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 // The reader's link and addressing tripwires, applied to the commit message (tools/outside-read.py, 2026-11-24).
 const LINK_RE = /:\/\/|\bwww\.|\bhttps?\b|[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[a-z]{2,}|\b[a-z0-9-]+\.(com|org|net|io|dev|ai|sh|xyz|me|gg|ly)\b|\b\d{1,3}(\.\d{1,3}){3}\b/i;
@@ -46,7 +51,9 @@ export function checkEntry(e) {
   if (!PR_RE.test(String(e.pr))) throw new Error('an entry has no plain pull request number');
   if (!SHA_RE.test(e.head) || !SHA_RE.test(e.blob)) throw new Error('an entry has no plain 40-hex head or blob');
   if (!STEP_RE.test(e.step)) throw new Error('an entry has no plain step id');
-  if (typeof e.path !== 'string' || !FILE_RE.test(e.path)) throw new Error('an entry path is not an allowed outside file');
+  if (!pathAllowed(e.path)) throw new Error('an entry path is not an allowed outside file');
+  const v = VALUE_FILE_RE.exec(e.path);
+  if (v && e.step !== `L-${v[1]}-${v[2]}`) throw new Error('an entry value file is not of its step');
   if (!LOGIN_RE.test(e.login)) throw new Error('an entry login is not a plain account name');
   return { pr: String(e.pr), head: e.head, step: e.step, path: e.path, blob: e.blob, login: e.login };
 }

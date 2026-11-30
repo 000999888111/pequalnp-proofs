@@ -313,3 +313,37 @@ test('the list itself: shape refused whole', () => {
     assert.equal(r.status, 3); assert.match(r.stdout, /^FAULT: land-by-push was started but did not run/);
   });
 }
+
+// ---- VALUE FILES (the value batch route): the path rule in land-by-push.mjs itself ----
+const E0 = { pr: '5', head: 'a'.repeat(40), step: 'L-meta-9', blob: 'b'.repeat(40), login: 'someone' };
+const okPath = (path, step = 'L-meta-9') => parseList(JSON.stringify([{ ...E0, step, path }]));
+test('value path rule: an L_ path, an R_ path and a V_ path are accepted', () => {
+  assert.equal(okPath('lean/PEqualNP/Outside/L_meta_9.lean').length, 1);
+  assert.equal(okPath('lean/PEqualNP/Outside/R_meta_9_3.lean').length, 1);
+  assert.equal(okPath('lean/PEqualNP/Outside/V_meta_9__k6.lean').length, 1);
+  assert.equal(okPath('lean/PEqualNP/Outside/V_meta_9__k0.lean').length, 1);
+  assert.equal(okPath('lean/PEqualNP/Outside/V_meta_9__k1234.lean').length, 1);
+});
+test('value path rule: a V_ path with a bad k, a bad name, another folder or another step is refused', () => {
+  for (const bad of ['V_meta_9__k06', 'V_meta_9__k', 'V_meta_9__k12345', 'V_meta_9__k-1', 'V_meta_9__k1a', 'V_meta_9_k6', 'V_meta_9__k6__k7', 'V_Meta_9__k6', 'V_meta__k6', 'V_meta_12345678__k6'])
+    assert.throws(() => okPath(`lean/PEqualNP/Outside/${bad}.lean`, 'L-meta-9'), /not an allowed outside file/, bad);
+  for (const bad of ['lean/PEqualNP/Outside/sub/V_meta_9__k6.lean', 'lean/PEqualNP/V_meta_9__k6.lean', 'lean/PEqualNP/Outside/V_meta_9__k6.lean.x', '../lean/PEqualNP/Outside/V_meta_9__k6.lean', '/lean/PEqualNP/Outside/V_meta_9__k6.lean', 'lean/PEqualNP/Outside/V_meta_9__k6.leanx', 'lean/PEqualNP/Defs/V_meta_9__k6.lean', 'lean/PEqualNP/Outside/X_meta_9.lean', 'lean/PEqualNP/Outside/V_meta_9__k6.lean\n'])
+    assert.throws(() => okPath(bad), /not an allowed outside file/, bad);
+  assert.throws(() => okPath('lean/PEqualNP/Outside/V_meta_9__k6.lean', 'L-meta-8'), /not of its step/);
+  assert.throws(() => okPath(7), /not an allowed outside file/);
+});
+test('value path rule: a V_ file lands through the whole chain (one added plain file, our merge)', () => {
+  const w = world();
+  const V = 'lean/PEqualNP/Outside/V_meta_9__k6.lean';
+  const e = pr(w, (work) => { writeFileSync(join(work, V), 'theorem v : True := trivial\n'); g(work, ['add', V]); g(work, ['commit', '-q', '-m', 'Value six']); return V; }, { step: 'L-meta-9' });
+  const { res, main } = land(w, [e]);
+  assert.equal(why(res, e.pr), 'landed');
+  assert.ok(g(w.root, ['--git-dir', w.remote, 'ls-tree', '-r', '--name-only', main]).includes(V));
+});
+test('value path rule: a V_ file with a second file in its head is left out', () => {
+  const w = world();
+  const V = 'lean/PEqualNP/Outside/V_meta_9__k6.lean';
+  const e = pr(w, (work, n) => { writeFileSync(join(work, V), 'theorem v : True := trivial\n'); writeFileSync(join(work, P(n)), 'x\n'); g(work, ['add', '-A']); g(work, ['commit', '-q', '-m', 'Value six']); return V; }, { step: 'L-meta-9' });
+  const { res } = land(w, [e]);
+  assert.match(why(res, e.pr), /changes more than one file/);
+});
