@@ -17,13 +17,29 @@
 //      author and committer names and addresses printable ASCII, at most 100 characters, none of ours.
 // The merge commits carry OUR fixed message and the project identity. Before the push the new tip's tree against
 // the old tip is exactly the landed files; the push never forces; a rejected push is rebuilt once on the new tip.
+// OUR COMMIT (pnp-red, 30 Nov: NO to landing the outsider's multi-line body, YES to a fixed generated message): a head
+// that passes every rule but (d)'s MESSAGE rules is not left out. Its one file lands by a ONE-PARENT commit of ours, our
+// fixed message from the list's own fields, the project identity; the head itself never enters main, so no outside
+// message does. Its pull request is then NOT marked merged by the push: the line says so, and the caller closes it.
+// THE LIGHT FETCH (30 Nov, the drain): main is fetched with no file contents (blob:none, a partial store); a head is
+// fetched whole, so the one file it adds is in the store. No check here reads a file of main, and a lazy read of a
+// missing object is turned off (GIT_NO_LAZY_FETCH), so a check that ever needed one fails closed, never fetches.
+// THE SHAPE (30 Nov, ONETREE): SHAPE 'octopus' (the default) keeps every per-head rule and the pre-push tree check, and
+// writes ONE tree for all heads and ONE merge commit instead of one merge-tree and one merge per head (buildOctopus);
+// 'chain' is all of the above, unchanged, kept as the fallback value of the same constant.
 import { execFileSync } from 'node:child_process';
-import { realpathSync } from 'node:fs';
+import { realpathSync, rmSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { FILE_RE, MAX_BYTES } from './outside-guard.mjs';
 
 export const MAX_ENTRIES = 500;
+// THE SHAPE OF THE LANDING (30 Nov, ONETREE; mac.top-left made octopus the default after a sandbox spike: one octopus of
+// 100 real heads, all 100 pull requests marked merged within 1 to 3 s): 'octopus' writes ONE tree and ONE merge commit
+// for all heads (buildOctopus below); 'chain' is the fallback, unchanged (one merge-tree and one merge commit per head).
+export const SHAPES = ['octopus', 'chain'];
+export const SHAPE = 'octopus';
 // THE LIST IN THE ONE INPUT (30 Nov, the drain): GitHub caps a dispatch's inputs at 65,535 characters IN ALL, so more
 // inputs buy nothing; 500 entries are about 104,000 characters of JSON. The intake may send the same JSON gzipped and
 // base64-coded after 'gz:' (500 real-shaped entries: about 41,000 characters; 500 distinct 39-character logins: about
@@ -48,7 +64,18 @@ const RESERVED = ['pequalnp', 'open-goat', 'anthropic', 'claude', 'github', 'nor
 const PRINTABLE = /^[\x20-\x7e]*$/;
 
 export class LeftOut extends Error {}
+// A MESSAGE refusal: the head is not left out, its file lands by our commit (OUR COMMIT above).
+export class OwnMessage extends LeftOut {}
+// OUR COMMIT IS OFF IN THIS CUT (redteam-1's refusal of 6b0dcab2, option (a)): the live driver reads only the lines
+// '(landed|in the chain|left out) #n[: reason]', so a message-refused head stays LEFT OUT with its message reason, exactly
+// as on main. The our-commit path stays in the code and comes on with the driver cut that closes and records such a PR.
+export const OUR_COMMIT = false;
+let ourCommit = OUR_COMMIT;
+// pnp-red's live cap (grant of 6b0dcab2, condition a): at most this many heads land in one push until a run of 300 to 500
+// parents is measured on GitHub with every PR shown merged. A head past the cap is left out and goes back to the landers.
+export const MAX_PARENTS = 100;
 const out = (why) => { throw new LeftOut(why); };
+const msgOut = (why) => { throw new OwnMessage(why); };
 
 // One entry of the intake's list, shape only. Throws a plain Error (the whole list is refused) on a bad shape.
 export function checkEntry(e) {
@@ -87,7 +114,7 @@ export function reserved(extra) {
 // (d) the raw commit object, as git stores it.
 export function checkCommitText(raw, names) {
   const cut = raw.indexOf('\n\n');
-  if (cut < 0) out('the commit has no message');
+  if (cut < 0) msgOut('the commit has no message');
   const head = raw.slice(0, cut).split('\n');
   let msg = raw.slice(cut + 2);
   const kinds = head.map((l) => l.split(' ')[0]);
@@ -109,21 +136,21 @@ export function checkCommitText(raw, names) {
     }
   }
   if (msg.endsWith('\n')) msg = msg.slice(0, -1);
-  if (msg.includes('\n')) out('the commit message is more than one line');
-  if (msg.length === 0 || msg.length > 200) out('the commit message is empty or longer than 200 characters');
-  if (!PRINTABLE.test(msg)) out('the commit message is not printable text');
-  if (LINK_RE.test(msg)) out('the commit message holds a link or an address');
-  if (ADDRESS_RE.test(msg)) out('the commit message addresses a reader');
+  if (msg.includes('\n')) msgOut('the commit message is more than one line');
+  if (msg.length === 0 || msg.length > 200) msgOut('the commit message is empty or longer than 200 characters');
+  if (!PRINTABLE.test(msg)) msgOut('the commit message is not printable text');
+  if (LINK_RE.test(msg)) msgOut('the commit message holds a link or an address');
+  if (ADDRESS_RE.test(msg)) msgOut('the commit message addresses a reader');
 }
 
 // git in the bare store: fixed configuration, no hooks, no system or global configuration, object checking on.
 export function gitIn(dir, auth) {
-  const env = { PATH: '/usr/bin:/bin', HOME: dir, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' };
+  const env = { PATH: '/usr/bin:/bin', HOME: dir, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C', GIT_NO_LAZY_FETCH: '1' };
   // The token reaches git as an environment-only header, never on a command line, in a remote URL or in a file.
   if (process.env.LAND_TEST_FILE_TRANSPORT === '1' && process.env.GIT_TRACE) env.GIT_TRACE = process.env.GIT_TRACE;   // the suite counts git calls
   if (auth) Object.assign(env, { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader', GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${auth}`).toString('base64')}` });
   const base = ['-c', 'core.hooksPath=/dev/null', '-c', 'fetch.fsckObjects=true', '-c', 'transfer.fsckObjects=true', '-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always', '-c', `protocol.file.allow=${process.env.LAND_TEST_FILE_TRANSPORT === '1' ? 'always' : 'never'}`, '-C', dir];
-  const git = (args, opts = {}) => execFileSync('git', base.concat(args), { env: { ...env, ...(opts.env || {}) }, encoding: 'utf8', maxBuffer: 8 << 20, stdio: ['ignore', 'pipe', 'pipe'], timeout: opts.timeout ?? 120000 }).replace(/\n$/, '');
+  const git = (args, opts = {}) => execFileSync('git', base.concat(args), { env: { ...env, ...(opts.env || {}) }, encoding: 'utf8', maxBuffer: 8 << 20, stdio: [opts.input == null ? 'ignore' : 'pipe', 'pipe', 'pipe'], input: opts.input, timeout: opts.timeout ?? 120000 }).replace(/\n$/, '');
   git.ok = (args, opts) => { try { git(args, opts); return true; } catch { return false; } };
   // A call whose output is read whether or not it succeeds (git push --porcelain prints its status lines on a refusal too).
   git.out = (args, opts = {}) => { try { return { ok: true, out: git(args, opts) }; } catch (e) { return { ok: false, out: String(e.stdout ?? '') }; } };
@@ -132,14 +159,32 @@ export function gitIn(dir, auth) {
 
 // (a), (b), (c) and (d) for one fetched head, against the tip it would be merged onto. Returns the merge tree.
 export function checkHead(git, e, fetched, tip, names) {
+  const { ours } = checkOwn(git, e, fetched, names, (parent) => git.ok(['merge-base', '--is-ancestor', parent, tip]));
+  // Read from main's TREE (ls-tree), never the file: in the light store main's files are absent by design.
+  if (git(['ls-tree', '--name-only', tip, '--', e.path]) !== '') out('the path already exists on main');
+  let tree;
+  try { tree = git(['merge-tree', '--write-tree', '--no-messages', tip, e.head]).split('\n')[0]; }
+  catch { out('the merge with main does not go through cleanly'); }
+  if (!SHA_RE.test(tree)) out('the merge did not give one tree');
+  const md = git(['diff-tree', '-r', '--no-renames', '--raw', '--full-index', `${tip}^{tree}`, tree]).split('\n').filter(Boolean);
+  if (md.length !== 1 || md[0] !== `:000000 100644 ${'0'.repeat(40)} ${e.blob} A\t${e.path}`) out('the merge with main is not that one file');
+  return { tree, ours };
+}
+
+// The checks of one head that never read main's tip: (a), (d), its one parent, (c) against that parent, the size.
+// `parentOnMain` is the one tip-dependent check, kept in its place in the chain's order; the octopus passes none
+// here and check every parent against the tip in one walk (onMain), so this part is computed once per head per run.
+export function checkOwn(git, e, fetched, names, parentOnMain = () => true) {
   if (fetched === 'not one commit on main') out("the head is not one commit whose parent is on main");
   if (fetched === 'too large or too slow') out('the head was too large or too slow to fetch');
   if (fetched === 'too many objects') out('the head brings more objects than one commit and one file');
   if (fetched === 'unreadable') out('the head could not be read');
   if (fetched !== e.head) out('the pull request head moved after the check');
-  checkCommitText(git(['cat-file', 'commit', e.head]), names);
+  let ours = null;
+  try { checkCommitText(git(['cat-file', 'commit', e.head]), names); }
+  catch (err) { if (!(err instanceof OwnMessage) || !ourCommit) throw err; ours = err.message; }
   const parent = git(['rev-parse', `${e.head}^1`]);
-  if (!git.ok(['merge-base', '--is-ancestor', parent, tip])) out("the head's parent is not on main");
+  if (!parentOnMain(parent)) out("the head's parent is not on main");
   const diff = git(['diff-tree', '-r', '--no-renames', '--no-commit-id', '--raw', '--full-index', parent, e.head]).split('\n').filter(Boolean);
   if (diff.length !== 1) out('the head changes more than one file');
   const m = /^:000000 100644 0{40} ([0-9a-f]{40}) A\t(.+)$/.exec(diff[0]);
@@ -147,14 +192,16 @@ export function checkHead(git, e, fetched, tip, names) {
   if (m[2] !== e.path) out('the added file is not the listed path');
   if (m[1] !== e.blob) out('the added file is not the listed content');
   if (Number(git(['cat-file', '-s', e.blob])) > MAX_BYTES) out('the added file is larger than the limit');
-  if (git.ok(['cat-file', '-e', `${tip}:${e.path}`])) out('the path already exists on main');
-  let tree;
-  try { tree = git(['merge-tree', '--write-tree', '--no-messages', tip, e.head]).split('\n')[0]; }
-  catch { out('the merge with main does not go through cleanly'); }
-  if (!SHA_RE.test(tree)) out('the merge did not give one tree');
-  const md = git(['diff-tree', '-r', '--no-renames', '--raw', '--full-index', `${tip}^{tree}`, tree]).split('\n').filter(Boolean);
-  if (md.length !== 1 || md[0] !== `:000000 100644 ${'0'.repeat(40)} ${e.blob} A\t${e.path}`) out('the merge with main is not that one file');
-  return tree;
+  return { parent, ours };
+}
+
+// Which of `shas` are ancestors of `tip`, in ONE walk: `rev-list <shas> --not <tip>` lists nothing exactly when all are.
+// Otherwise (or if a sha is not in the store) each is asked alone, as the chain does.
+export function onMain(git, shas, tip) {
+  const u = [...new Set(shas)];
+  if (!u.length) return new Set();
+  try { if (git(['rev-list', '-n', '1', ...u, '--not', tip]) === '') return new Set(u); } catch { /* asked one by one below */ }
+  return new Set(u.filter((s) => git.ok(['merge-base', '--is-ancestor', s, tip])));
 }
 
 const IDENT = { GIT_AUTHOR_NAME: 'pequalnp', GIT_AUTHOR_EMAIL: 'noreply@pequalnp.com', GIT_COMMITTER_NAME: 'pequalnp', GIT_COMMITTER_EMAIL: 'noreply@pequalnp.com' };
@@ -167,10 +214,12 @@ export function buildChain(git, list, heads, tip0, names) {
   for (const e of list) {
     try {
       if (landed.some((x) => x.path === e.path || x.pr === e.pr)) out('the list names this path or pull request twice');
-      const tree = checkHead(git, e, heads[e.pr], tip, names);
-      tip = git(['commit-tree', tree, '-p', tip, '-p', e.head, '-m', `Land ${e.step} (#${e.pr}) by ${e.login}`], { env: IDENT });
+      const { tree, ours } = checkHead(git, e, heads[e.pr], tip, names);
+      // The message is built from the list's shape-checked fields only (step, number, login), never from the head.
+      const parents = ours ? ['-p', tip] : ['-p', tip, '-p', e.head];
+      tip = git(['commit-tree', tree, ...parents, '-m', `Land ${e.step} (#${e.pr}) by ${e.login}`], { env: IDENT });
       landed.push(e);
-      results.push({ pr: e.pr, landed: true });
+      results.push(ours ? { pr: e.pr, landed: true, ours } : { pr: e.pr, landed: true });
     } catch (err) {
       if (!(err instanceof LeftOut)) throw err;
       results.push({ pr: e.pr, landed: false, why: err.message });
@@ -183,9 +232,97 @@ export function buildChain(git, list, heads, tip0, names) {
   return { tip, results };
 }
 
+// THE OCTOPUS (30 Nov, ONETREE, for the red team): the chain runs one merge-tree per head on the 56,000-entry Outside folder
+// (about 0.47 s each, 201 s to rebuild 500 on a moved main). Here the landed files are added to the tip's tree through ONE
+// temporary index in the store: read-tree <tip>, update-index with the (mode blob path) lines, write-tree.
+// write-tree runs --missing-ok because main's files are absent in the light store BY DESIGN (without it git scans the
+// promisor packs, 52 s, and then fails on the turned-off lazy read); every landed file is shown present by checkOwn
+// (cat-file -s), and the tree check below holds the new tree to exactly the landed files, as in the chain.
+// THE LIST'S COLLISIONS (pnp-red bar and mac.top-left, 30 Nov): entries that share a PATH or a PULL REQUEST are ALL left
+// out (the chain lands the first). Entries of one STEP at different paths: the first in the list's order that passes every
+// check lands, each later one is left out ("first accepted per unit"; the driver lists in acceptance order). Value files
+// (V_) are exempt from the step rule: two of one step at different paths (different k) both land.
+// Then the per-head checks, the chain's (a) to (d) in the chain's order of reasons: checkOwn (memoized per head and
+// fetched commit, so a rebuild on a moved main reuses it), then the parent on the NEW tip (one walk for all heads) and
+// the path not on the NEW tip (one ls-tree for all paths): only those two read the tip.
+// The commits, all ours, identity pequalnp: if any head's MESSAGE was refused, first ONE one-parent commit [tip] whose tree
+// is the tip plus exactly those files (LAND-LIGHT's our commit; those heads are never parents and their pull requests
+// stay open); then ONE octopus commit [that commit or the tip, every merged head in the list's order] whose tree adds the
+// merged files. Each message is "Land <K> proofs" (plus " by our commit") and one line "Land <step> (#<pr>) by <login>" per
+// entry, all from the list's shape-checked fields, nothing of any head's text.
+// (ogchecker-1's OCTOPUS cases, 18:51Z, to pnp-red's bar) a path, a pull request or a STEP named twice in one list: every
+// such entry is left out (value files too: the driver claims one family at a time, so a step twice is never expected).
+const sameStep = (a, b) => a.step === b.step;
+export function buildOctopus(git, list, heads, tip0, names, memo, dir) {
+  const own = {};
+  for (const e of list) {
+    const key = `${e.pr} ${heads[e.pr]}`;
+    if (!memo.own.has(key)) {
+      try { memo.own.set(key, checkOwn(git, e, heads[e.pr], names)); }
+      catch (err) { if (!(err instanceof LeftOut)) throw err; memo.own.set(key, { why: err.message }); }
+    }
+    own[e.pr] = memo.own.get(key);
+  }
+  const twice = (e) => list.some((x) => x !== e && (x.pr === e.pr || x.path === e.path)) ? 'the list names this path or pull request twice'
+    : list.some((x) => x !== e && sameStep(x, e)) ? 'the list names this step twice' : null;
+  const ok = list.filter((e) => !own[e.pr].why && !twice(e));
+  const parentsOn = onMain(git, ok.map((e) => own[e.pr].parent), tip0);
+  const onTip = new Set(ok.length ? git(['ls-tree', '--name-only', '-z', tip0, '--', ...new Set(ok.map((e) => e.path))]).split('\0').filter(Boolean) : []);
+  // (pnp-red condition c) A FILE/FOLDER CLASH leaves that ONE entry out, never the batch: a folder on the entry's way that is
+  // a file on the tip, or another entry of the list that would sit under this path as a folder.
+  const dirsOf = (p) => p.split('/').slice(0, -1).map((_, i, a) => a.slice(0, i + 1).join('/'));
+  const dirs = [...new Set(ok.flatMap((e) => dirsOf(e.path)))];
+  const kind = {};
+  if (dirs.length) git(['cat-file', '--batch-check=%(objecttype)'], { input: dirs.map((d) => `${tip0}:${d}\n`).join('') }).split('\n').forEach((t, i) => { kind[dirs[i]] = t.trim(); });
+  const clash = (e) => dirsOf(e.path).some((d) => kind[d] && kind[d] !== 'tree' && !kind[d].endsWith('missing')) || ok.some((x) => x !== e && x.path.startsWith(`${e.path}/`));
+  const results = [];
+  const landed = [];
+  for (const e of list) {
+    try {
+      if (twice(e)) out(twice(e));
+      const o = own[e.pr];
+      if (o.why) out(o.why);
+      if (!parentsOn.has(o.parent)) out("the head's parent is not on main");
+      if (onTip.has(e.path)) out('the path already exists on main');
+      if (clash(e)) out('the path clashes with a file or folder on main');
+      if (landed.length >= MAX_PARENTS) out(`the batch is full: at most ${MAX_PARENTS} heads land in one push`);
+      landed.push(e);
+      results.push(o.ours ? { pr: e.pr, landed: true, ours: o.ours } : { pr: e.pr, landed: true });
+    } catch (err) {
+      if (!(err instanceof LeftOut)) throw err;
+      results.push({ pr: e.pr, landed: false, why: err.message });
+    }
+  }
+  if (!landed.length) return { tip: tip0, results };
+  const ours = landed.filter((e) => own[e.pr].ours), merged = landed.filter((e) => !own[e.pr].ours);
+  const idx = { GIT_INDEX_FILE: join(resolve(dir), 'land-index') };
+  const fileLine = (e) => `:000000 100644 ${'0'.repeat(40)} ${e.blob} A\t${e.path}`;
+  const line = (e) => `Land ${e.step} (#${e.pr}) by ${e.login}`;
+  // Adds `es` to the index and writes the tree; it must differ from the old tip's by exactly every file added so far.
+  const so = [];
+  const addAndWrite = (es) => {
+    git(['update-index', '--add', '--index-info'], { env: idx, input: es.map((e) => `100644 ${e.blob}\t${e.path}\n`).join('') });
+    const tree = git(['write-tree', '--missing-ok'], { env: idx });
+    so.push(...es);
+    const got = git(['diff-tree', '-r', '--no-renames', '--raw', '--full-index', `${tip0}^{tree}`, tree]).split('\n').filter(Boolean).sort();
+    if (JSON.stringify(so.map(fileLine).sort()) !== JSON.stringify(got)) throw new Error('the new main differs from the old by more than the landed files: nothing is pushed');
+    return tree;
+  };
+  let tip = tip0;
+  try {
+    git(['read-tree', tip0], { env: idx });
+    if (ours.length) tip = git(['commit-tree', addAndWrite(ours), '-p', tip, '-m', ours.length === 1 ? line(ours[0]) : `Land ${ours.length} proofs by our commit\n\n${ours.map(line).join('\n')}`], { env: IDENT });
+    if (merged.length) tip = git(['commit-tree', addAndWrite(merged), '-p', tip, ...merged.flatMap((e) => ['-p', e.head]), '-m', `Land ${merged.length} proofs\n\n${merged.map(line).join('\n')}`], { env: IDENT });
+  } finally { rmSync(idx.GIT_INDEX_FILE, { force: true }); }
+  // Before any push, once more on the commit itself: the new tip's tree against the old tip is exactly the landed files.
+  const got = git(['diff-tree', '-r', '--no-renames', '--raw', '--full-index', `${tip0}^{tree}`, `${tip}^{tree}`]).split('\n').filter(Boolean).sort();
+  if (JSON.stringify(landed.map(fileLine).sort()) !== JSON.stringify(got)) throw new Error('the new main differs from the old by more than the landed files: nothing is pushed');
+  return { tip, results };
+}
+
 // Before the push a head is only 'in the chain'; 'landed' is said only after the push went through (red team, 20:46Z).
 export function report(results, pushed = false) {
-  return results.map((r) => (r.landed ? `${pushed ? 'landed' : 'in the chain'} #${r.pr}` : `left out #${r.pr}: ${r.why}`)).join('\n');
+  return results.map((r) => (r.landed ? `${pushed ? 'landed' : 'in the chain'} #${r.pr}${r.ours ? (pushed ? ' by our commit: its pull request stays open' : ' by our commit') : ''}` : `left out #${r.pr}: ${r.why}`)).join('\n');
 }
 
 // The job: fetch, build, push (never forced), rebuild once on a moved main.
@@ -232,13 +369,18 @@ export function apiParentsMany(repo, auth) {
 // bad head costs only itself. A head is still fetched only after its parent is shown on main and its pull request head
 // is read as the listed commit; a head that moved is never fetched.
 export const FETCH_CHUNK = 25;
-export function readHeads(git, list, tip0, parents) {
+// With a `memo` (the octopus): the parents are checked against the tip in one walk (onMain), and on a rebuild a
+// head whose pull request still reads as the commit already fetched in this run is NOT fetched again. The ls-remote
+// still runs every attempt, so a head that moved meanwhile is still left out as moved.
+export function readHeads(git, list, tip0, parents, memo) {
   const heads = {};
   const want = [];
+  const single = (p) => Array.isArray(p) && p.length === 1 && SHA_RE.test(p[0]);
+  const on = memo ? onMain(git, list.map((e) => parents[e.head]).filter(single).map((p) => p[0]), tip0) : null;
   for (const e of list) {
     const p = parents[e.head];
     if (!Array.isArray(p)) { heads[e.pr] = 'unreadable'; continue; }
-    if (p.length !== 1 || !SHA_RE.test(p[0]) || !git.ok(['merge-base', '--is-ancestor', p[0], tip0])) { heads[e.pr] = 'not one commit on main'; continue; }
+    if (!single(p) || !(on ? on.has(p[0]) : git.ok(['merge-base', '--is-ancestor', p[0], tip0]))) { heads[e.pr] = 'not one commit on main'; continue; }
     want.push(e);
   }
   const current = {};
@@ -256,20 +398,40 @@ export function readHeads(git, list, tip0, parents) {
     const c = current[e.pr] ?? '';
     if (!SHA_RE.test(c)) { heads[e.pr] = 'unreadable'; continue; }
     if (c !== e.head) { heads[e.pr] = c; continue; }
+    if (memo?.fetched.has(e.pr)) { heads[e.pr] = memo.fetched.get(e.pr); continue; }
     get.push(e);
   }
-  const fetch = (es, timeout) => git.ok(['fetch', '-q', '--no-tags', '--no-recurse-submodules', 'origin', ...es.map((e) => `+${e.head}:refs/land/pr/${e.pr}`)], { timeout });
+  // THE LIGHT STORE (30 Nov): a head is fetched with the same blob:none filter as main (so object checking, which is on,
+  // never asks for the files of main its tree names), and then its ONE listed file is fetched by hash. A head whose
+  // fetch or whose file's fetch fails or is slow is left out as before; nothing else is ever read lazily. The file
+  // fetched is the one the head ITSELF adds (read from its tree against its parent), never the listed hash, so a wrong
+  // listed hash still meets checkHead's own reason and no object the head does not add is ever asked for.
+  const fetch = (es, timeout) => git.ok(['fetch', '-q', '--no-tags', '--no-recurse-submodules', '--filter=blob:none', 'origin', ...es.map((e) => `+${e.head}:refs/land/pr/${e.pr}`)], { timeout });
+  const added = (e) => {   // the one plain file the head adds, or null (checkHead then says why it is left out)
+    const d = git(['diff-tree', '-r', '--no-renames', '--no-commit-id', '--raw', '--full-index', `${e.head}^1`, e.head]).split('\n').filter(Boolean);
+    const m = d.length === 1 && /^:000000 100644 0{40} ([0-9a-f]{40}) A\t/.exec(d[0]);
+    return m ? m[1] : null;
+  };
+  const fetchBlobs = (bs, timeout) => bs.length === 0 || git.ok(['fetch', '-q', '--no-tags', '--no-recurse-submodules', '--no-filter', '--no-write-fetch-head', 'origin', ...new Set(bs)], { timeout });
   for (let i = 0; i < get.length; i += FETCH_CHUNK) {
     const part = get.slice(i, i + FETCH_CHUNK);
     const okAll = fetch(part, 30000 + 4000 * part.length);
+    const got = [];
     for (const e of part) {
-      if (okAll || fetch([e], 30000)) heads[e.pr] = git(['rev-parse', `refs/land/pr/${e.pr}`]);
-      else { heads[e.pr] = 'too large or too slow'; continue; }
-      if (heads[e.pr] === e.head && git.ok(['rev-parse', `${e.head}^1`])) {
-        const n = git(['rev-list', '--objects', `${e.head}^1..${e.head}`]).split('\n').filter(Boolean).length;
+      if (okAll || fetch([e], 30000)) { heads[e.pr] = git(['rev-parse', `refs/land/pr/${e.pr}`]); if (heads[e.pr] === e.head) got.push(e); }
+      else heads[e.pr] = 'too large or too slow';
+    }
+    const blob = Object.fromEntries(got.map((e) => [e.pr, git.ok(['rev-parse', `${e.head}^1`]) ? added(e) : null]));
+    const okBlobs = fetchBlobs(got.map((e) => blob[e.pr]).filter(Boolean), 30000 + 4000 * got.length);
+    for (const e of got) {
+      if (blob[e.pr] && !okBlobs && !fetchBlobs([blob[e.pr]], 30000)) { heads[e.pr] = 'too large or too slow'; continue; }
+      if (git.ok(['rev-parse', `${e.head}^1`])) {
+        const n = git(['rev-list', '--objects', '--missing=allow-promisor', `${e.head}^1..${e.head}`]).split('\n').filter(Boolean).length;
         if (n > 16) heads[e.pr] = 'too many objects';
       }
     }
+    // What this attempt fetched and read, kept for a rebuild (the octopus): the head's sha or the reason.
+    if (memo) for (const e of part) memo.fetched.set(e.pr, heads[e.pr]);
   }
   return heads;
 }
@@ -281,6 +443,8 @@ export function readHeads(git, list, tip0, parents) {
 // EVERY check from the start against the new tip, so a head whose path a squash landing put on main meanwhile is LEFT OUT
 // (back to the squash path), never pushed over. At most MAX_TRIES tries, a short random wait between, a total time bound
 // well inside the job's twenty minutes; never a force. One line per attempt; "landed" only after the push that went through.
+// The octopus reads every pull request head again too (one ls-remote), but fetches only a head that moved, and reuses
+// each head's checkOwn verdict; the parent and the path are checked against the new tip, and the one tree is written anew.
 export const MAX_TRIES = 10, TOTAL_MS = 5 * 60 * 1000;
 export function pushStatus(out) {
   // 'pushed' | 'fast-forward' | 'other', from the porcelain status line of refs/heads/main.
@@ -314,16 +478,23 @@ export function remoteRejected(out) {
   return flag === '!' && summary.trim().startsWith('[remote rejected]');
 }
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-export function run({ dir, remote, listJson, extraNames, auth, parentsOf, parentsOfMany, log = console.log, beforePush = () => {}, maxTries = MAX_TRIES, totalMs = TOTAL_MS, waitMs = () => 500 + Math.floor(Math.random() * 2500), retryRemoteRejected = RETRY_REMOTE_REJECTED_IF_MAIN_MOVED }) {
+export function run({ dir, remote, listJson, extraNames, auth, parentsOf, parentsOfMany, log = console.log, beforePush = () => {}, maxTries = MAX_TRIES, totalMs = TOTAL_MS, waitMs = () => 500 + Math.floor(Math.random() * 2500), retryRemoteRejected = RETRY_REMOTE_REJECTED_IF_MAIN_MOVED, shape = SHAPE, testTamper, ourCommit: allowOurs = OUR_COMMIT }) {
+  if (!SHAPES.includes(shape)) throw new Error('no such shape of landing');
+  ourCommit = allowOurs === true && process.env.LAND_TEST_FILE_TRANSPORT === '1' ? true : OUR_COMMIT;   // on only in the suite until the driver cut
   const list = parseList(listJson);
+  // The octopus keeps, across attempts, what never reads main's tip: the fetched heads and checkOwn's verdicts.
+  const memo = shape === 'chain' ? undefined : { fetched: new Map(), own: new Map() };
   const names = reserved(extraNames);
   const git = gitIn(dir, auth);
   git(['init', '-q', '--bare', '.']);
   git(['remote', 'add', 'origin', remote]);
+  // A partial store (the light fetch): origin promises the files main's history names; no default filter is set, so a
+  // head's fetch is whole.
+  for (const [k, v] of [['core.repositoryformatversion', '1'], ['extensions.partialClone', 'origin'], ['remote.origin.promisor', 'true']]) git(['config', k, v]);
   // (30 Nov 00:2xZ) main's first fetch into the empty store is the whole repository (80,000+ files): the default 120 s
   // limit killed trial five at exactly 120 s ('spawnSync git ETIMEDOUT'), with fifty heads chosen and none read yet. Ten minutes,
   // inside the job's own limit; a later fetch of main (a retry) is small.
-  const fetchMain = () => { git(['fetch', '-q', '--no-tags', '--no-recurse-submodules', 'origin', '+refs/heads/main:refs/land/main'], { timeout: 600000 }); return git(['rev-parse', 'refs/land/main']); };
+  const fetchMain = () => { git(['fetch', '-q', '--no-tags', '--no-recurse-submodules', '--filter=blob:none', 'origin', '+refs/heads/main:refs/land/main'], { timeout: 600000 }); return git(['rev-parse', 'refs/land/main']); };
   let tip0 = fetchMain();
   const began = Date.now(); let remoteRetries = 0;
   // A head is fetched only after its parent, read through the API, is shown to be on main: such a head brings one
@@ -340,8 +511,19 @@ export function run({ dir, remote, listJson, extraNames, auth, parentsOf, parent
   for (let attempt = 1; ; attempt++) {
     if (attempt > 1) tip0 = fetchMain();   // a fresh main, then every head and every check again, from the start
     readParents();
-    const heads = readHeads(git, list, tip0, parents);
-    const { tip, results } = buildChain(git, list, heads, tip0, names);
+    const heads = readHeads(git, list, tip0, parents, memo);
+    let { tip, results } = memo ? buildOctopus(git, list, heads, tip0, names, memo, dir) : buildChain(git, list, heads, tip0, names);
+    // A refusal after this point carries every row, none landed, each saying so (ogchecker-1's case 7).
+    const refused = (msg) => { const e = new Error(msg); e.results = results.map((r) => ({ pr: r.pr, landed: false, why: r.landed ? `the push was refused: ${msg}` : r.why })); return e; };
+    // The suite's hook (LAND_TEST_FILE_TRANSPORT only): a commit it returns replaces the built tip, so the guard below is forced.
+    if (testTamper && process.env.LAND_TEST_FILE_TRANSPORT === '1') { const t = testTamper({ git, tip0, tip }); if (t) tip = t; }
+    // THE WHOLE-COMMIT GUARD, in run() for both shapes, on the very commit to be pushed: new tip vs old tip is exactly the
+    // landed rows' files (each listed path with its listed blob), or nothing is pushed.
+    if (results.some((r) => r.landed)) {
+      const want = results.filter((r) => r.landed).map((r) => list.find((e) => e.pr === r.pr)).map((e) => `:000000 100644 ${'0'.repeat(40)} ${e.blob} A\t${e.path}`).sort();
+      const got = git(['diff-tree', '-r', '--no-renames', '--raw', '--full-index', `${tip0}^{tree}`, `${tip}^{tree}`]).split('\n').filter(Boolean).sort();
+      if (JSON.stringify(want) !== JSON.stringify(got)) throw refused('the new main differs from the old by more than the landed files: nothing is pushed');
+    }
     // Each entry's line is printed BEFORE the push, so a refused push still shows what was judged (rehearsal 1).
     log(report(results));
     if (!results.some((r) => r.landed)) { log(`attempt ${attempt}: tip ${tip0.slice(0, 10)}: nothing in the chain`); log('nothing to land: no push'); return results; }
@@ -349,15 +531,15 @@ export function run({ dir, remote, listJson, extraNames, auth, parentsOf, parent
     const { out } = git.out(['push', '--porcelain', 'origin', `${tip}:refs/heads/main`]);
     const st = pushStatus(out);
     log(`attempt ${attempt}: tip ${tip0.slice(0, 10)}: ${st === 'pushed' ? 'pushed' : st === 'fast-forward' ? 'refused, not a fast-forward' : 'refused, another kind'}`);
-    if (st === 'pushed') { log('pushed: these heads are on main'); log(results.filter((r) => r.landed).map((r) => `landed #${r.pr}`).join('\n')); return results; }
+    if (st === 'pushed') { log('pushed: these heads are on main'); log(report(results.filter((r) => r.landed), true)); return results; }
     if (st === 'other') log(`attempt ${attempt}: the refusal's kind (data, not acted on): ${pushKind(out)}`);
     if (st === 'other' && retryRemoteRejected && remoteRejected(out)) {
       const now = fetchMain();
       log(`attempt ${attempt}: main ${now === tip0 ? 'did not move' : 'moved'} since this attempt's tip`);
-      if (now === tip0) throw new Error('the push was refused by the remote and main did not move: nothing landed, nothing forced');
-      if (++remoteRetries > MAX_REMOTE_RETRIES) throw new Error(`the push was refused by the remote ${remoteRetries} times while main moved: nothing landed, nothing forced`);
-    } else if (st !== 'fast-forward') throw new Error('the push was refused, not as a fast-forward: nothing landed, nothing forced');
-    if (attempt >= maxTries || Date.now() - began >= totalMs) throw new Error(`the push was refused as not a fast-forward${retryRemoteRejected ? ' or by the remote while main moved' : ''} ${attempt} times: nothing landed, nothing forced`);
+      if (now === tip0) throw refused('the push was refused by the remote and main did not move: nothing landed, nothing forced');
+      if (++remoteRetries > MAX_REMOTE_RETRIES) throw refused(`the push was refused by the remote ${remoteRetries} times while main moved: nothing landed, nothing forced`);
+    } else if (st !== 'fast-forward') throw refused('the push was refused, not as a fast-forward: nothing landed, nothing forced');
+    if (attempt >= maxTries || Date.now() - began >= totalMs) throw refused(`the push was refused as not a fast-forward${retryRemoteRejected ? ' or by the remote while main moved' : ''} ${attempt} times: nothing landed, nothing forced`);
     pause(waitMs());
   }
 }

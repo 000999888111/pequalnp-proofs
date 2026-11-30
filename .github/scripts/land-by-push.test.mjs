@@ -6,9 +6,14 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { run, parseList, checkCommitText, reserved, LeftOut, MAX_ENTRIES, pushStatus, MAX_TRIES, pushKind, remoteRejected, RETRY_REMOTE_REJECTED_IF_MAIN_MOVED, MAX_REMOTE_RETRIES } from './land-by-push.mjs';
+import { run as runAny, parseList, checkCommitText, reserved, LeftOut, MAX_ENTRIES, pushStatus, MAX_TRIES, pushKind, remoteRejected, RETRY_REMOTE_REJECTED_IF_MAIN_MOVED, MAX_REMOTE_RETRIES, OUR_COMMIT, MAX_PARENTS } from './land-by-push.mjs';
 
 process.env.LAND_TEST_FILE_TRANSPORT = '1';
+// The cases above the ONE TREE section are the CHAIN's (the fallback shape), as they were; the octopus (the default)
+// has its own cases at the end, and the parity case holds both shapes to the same per-head results.
+// The cases above keep testing the our-commit path (switched OFF in production by OUR_COMMIT, redteam-1's option (a)):
+// ourCommit: true turns it on in the suite only. The production default is tested at the end ('option a').
+const run = (o) => runAny({ shape: 'chain', ourCommit: true, ...o });
 const ENV = { PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', LC_ALL: 'C' };
 const ID = (name = 'Some One', email = 'someone@users.noreply.example') => ({ GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: email, GIT_AUTHOR_DATE: '1700000000 +0000', GIT_COMMITTER_DATE: '1700000000 +0000' });
 const g = (dir, args, env = {}) => execFileSync('git', ['-C', dir, ...args], { env: { ...ENV, ...ID(), ...env }, encoding: 'utf8' }).replace(/\n$/, '');
@@ -21,6 +26,7 @@ function world() {
   mkdirSync(work);
   g(root, ['init', '-q', '--bare', '-b', 'main', remote]);
   g(root, ['--git-dir', remote, 'config', 'uploadpack.allowAnySHA1InWant', 'true']);  // as the service allows a fetch by hash
+  g(root, ['--git-dir', remote, 'config', 'uploadpack.allowFilter', 'true']);          // as the service allows a filtered fetch
   g(work, ['init', '-q', '-b', 'main']);
   mkdirSync(join(work, 'lean/PEqualNP/Outside'), { recursive: true });
   writeFileSync(join(work, 'README'), 'base\n');
@@ -96,12 +102,15 @@ test('each rehearsal case is LEFT OUT with its fixed reason, and the good one be
   assert.equal(why(res, addRemove.pr), 'the head is not one commit whose parent is on main');
   assert.equal(why(res, wrongHash.pr), 'the added file is not the listed content');
   assert.match(why(res, moved.pr), /head moved after the check|could not be read/);
-  assert.equal(why(res, link.pr), 'the commit message holds a link or an address');
-  assert.equal(why(res, ctrl.pr), 'the commit message is not printable text');
-  assert.equal(why(res, long.pr), 'the commit message is empty or longer than 200 characters');
+  // A message the rules refuse no longer leaves the head out (pnp-red, 30 Nov): its file lands by OUR commit with our
+  // fixed message, and the head (with its message) never enters main.
+  const ours = (n) => res.find((r) => r.pr === n)?.ours;
+  assert.equal(ours(link.pr), 'the commit message holds a link or an address');
+  assert.equal(ours(ctrl.pr), 'the commit message is not printable text');
+  assert.equal(ours(long.pr), 'the commit message is empty or longer than 200 characters');
+  assert.equal(ours(addressed.pr), 'the commit message addresses a reader');
   assert.equal(why(res, dressed.pr), "the commit's author carries a name that is ours or the service's");
   assert.match(why(res, exists.pr), /does not add one plain file|already exists/);
-  assert.equal(why(res, addressed.pr), 'the commit message addresses a reader');
 });
 
 test('a path that another entry of the same list already lands is left out', () => {
@@ -414,4 +423,223 @@ test('drain: the heads are read with one ls-remote per attempt and chunked fetch
   assert.equal((t.match(/trace: built-in: git ls-remote /g) || []).length, 1);
   const fetches = (t.match(/trace: built-in: git fetch .*refs\/land\/pr\//g) || []).length;
   assert.ok(fetches >= 1 && fetches <= Math.ceil(30 / LBP_MOD.FETCH_CHUNK), String(fetches));
+});
+
+// OUR COMMIT FOR A MESSAGE THE RULES REFUSE (pnp-red, 30 Nov: NO to landing the outsider's multi-line body, YES to a fixed
+// generated message). The file lands by a one-parent commit of ours; the head is not in main, so the pull request stays
+// open and the caller closes it; nothing of the outsider's message reaches main.
+const OUTSIDE_LINE = 'Co-authored-by: Someone Else <x@y.z>';
+test('ours: a multi-line message head lands by our one-parent commit; its message never reaches main', () => {
+  const w = world(); const before = g(w.root, ['--git-dir', w.remote, 'rev-parse', 'main']);
+  const e = pr(w, add(`Prove a step\n\n${OUTSIDE_LINE}\n[skip ci]`));
+  const { res, text, main } = land(w, [e]);
+  assert.deepEqual(res, [{ pr: e.pr, landed: true, ours: 'the commit message is more than one line' }]);
+  assert.equal(g(w.root, ['--git-dir', w.remote, 'log', '-1', '--format=%P|%s|%b|%an|%cn', main]), `${before}|Land L-meta-9 (#${e.pr}) by someone||pequalnp|pequalnp`);
+  assert.throws(() => g(w.root, ['--git-dir', w.remote, 'merge-base', '--is-ancestor', e.head, main]));
+  assert.equal(g(w.root, ['--git-dir', w.remote, 'rev-parse', `${main}:${e.path}`]), e.blob);
+  assert.doesNotMatch(g(w.root, ['--git-dir', w.remote, 'log', '--format=%B', main]), /Co-authored-by|skip ci/);
+  assert.match(text, new RegExp(`^in the chain #${e.pr} by our commit$`, 'm'));
+  assert.match(text, new RegExp(`^landed #${e.pr} by our commit: its pull request stays open$`, 'm'));
+});
+
+test('ours: merge, ours, merge in one push, in the list order; the tree check covers all three', () => {
+  const w = world(); const a = pr(w, add()), b = pr(w, add('two\nlines')), c = pr(w, add());
+  const { res, main } = land(w, [a, b, c]);
+  assert.deepEqual(res.map((r) => [r.landed, r.ours ?? null]), [[true, null], [true, 'the commit message is more than one line'], [true, null]]);
+  assert.equal(g(w.root, ['--git-dir', w.remote, 'rev-list', '--count', '--merges', main]), '2');
+  assert.equal(g(w.root, ['--git-dir', w.remote, 'log', '-3', '--format=%s', main]), [c, b, a].map((e) => `Land L-meta-9 (#${e.pr}) by someone`).join('\n'));
+  for (const e of [a, b, c]) assert.equal(g(w.root, ['--git-dir', w.remote, 'rev-parse', `${main}:${e.path}`]), e.blob);
+});
+
+test('ours: every other rule still holds for a multi-line head (a second file, a signature-free dressed author)', () => {
+  const w = world();
+  const second = pr(w, (work, n) => { writeFileSync(join(work, 'extra.txt'), 'x\n'); g(work, ['add', 'extra.txt']); return add('a\nb')(work, n); });
+  const dressed = pr(w, add('a\nb', { GIT_AUTHOR_NAME: 'pequalnp bot' }));
+  const { res } = land(w, [second, dressed]);
+  assert.equal(why(res, second.pr), 'the head changes more than one file');
+  assert.equal(why(res, dressed.pr), "the commit's author carries a name that is ours or the service's");
+});
+
+// THE LIGHT FETCH OF MAIN (30 Nov, the drain): main comes without file contents (blob:none); a head brings its own file.
+test('light: the store holds no file of main, only the landed heads\' files, and no lazy read happens', () => {
+  const w = world();
+  for (let i = 0; i < 30; i++) writeFileSync(join(w.work, P(5000 + i)), `theorem m${i} : True := trivial\n`);
+  g(w.work, ['add', '-A']); g(w.work, ['commit', '-qm', 'thirty on main']); g(w.work, ['push', '-q', 'origin', 'main']);
+  const a = pr(w, add()), b = pr(w, add('x\ny'));
+  const { res, dir } = land(w, [a, b]);
+  assert.deepEqual(res.map((r) => r.landed), [true, true]);
+  const blobs = g(w.root, ['--git-dir', dir, 'cat-file', '--batch-all-objects', '--batch-check=%(objecttype) %(objectname)']).split('\n').filter((l) => l.startsWith('blob ')).map((l) => l.slice(5)).sort();
+  assert.deepEqual(blobs, [a.blob, b.blob].sort());
+});
+
+test('light: a path main already has is still found without its file in the store', () => {
+  const w = world(); const e = pr(w, add());
+  writeFileSync(join(w.work, e.path), 'theorem other : True := trivial\n'); g(w.work, ['add', e.path]); g(w.work, ['commit', '-qm', 'same path']); g(w.work, ['push', '-q', 'origin', 'main']);
+  const m = pr(w, add('a\nb')); writeFileSync(join(w.work, m.path), 'theorem o2 : True := trivial\n'); g(w.work, ['add', m.path]); g(w.work, ['commit', '-qm', 'same path 2']); g(w.work, ['push', '-q', 'origin', 'main']);
+  const { res, dir } = land(w, [e, m]);
+  assert.equal(why(res, e.pr), 'the path already exists on main');
+  assert.equal(why(res, m.pr), 'the path already exists on main');
+  assert.equal(g(w.root, ['--git-dir', dir, 'config', 'extensions.partialClone']), 'origin');
+});
+
+// ONE TREE (30 Nov, ONETREE, for the red team): every landed file is added to main's tree in ONE write, so a rebuild on a
+// moved main costs seconds, not one merge-tree per head. 'octopus' (the default): ONE merge commit, parents [main, every
+// merged head]. 'chain' is the fallback. Every per-head rule is the same in both shapes.
+const SHAPED = ['octopus'];
+const unit = (e) => ({ ...e, step: `L-meta-${e.pr}` });   // one step per entry: the octopus leaves a later entry of one step out
+const mixed = (w) => {
+  const a = unit(pr(w, add())), o = unit(pr(w, add('two\nlines'))), b = unit(pr(w, add()));
+  const bad = { ...unit(pr(w, add())), blob: 'f'.repeat(40) };
+  const dressed = unit(pr(w, add('Prove a step', { GIT_AUTHOR_NAME: 'pequalnp bot' })));
+  const second = unit(pr(w, (work, n) => { writeFileSync(join(work, 'extra.txt'), 'x\n'); g(work, ['add', 'extra.txt']); return add()(work, n); }));
+  const notMain = unit(pr(w, (work, n) => { add('first')(work, n); writeFileSync(join(work, P(n)), 'x\n'); g(work, ['commit', '-qam', 'second']); return P(n); }));
+  const moved = unit(pr(w, add())); const movedEntry = { ...moved, head: 'e'.repeat(40) };
+  const c = unit(pr(w, add()));
+  return { merged: [a, b, c], ours: [o], list: [a, o, b, bad, dressed, second, notMain, movedEntry, c], second, movedEntry };
+};
+const rg = (w, args) => g(w.root, ['--git-dir', w.remote, ...args]);
+const fileLine = (e) => `:000000 100644 ${'0'.repeat(40)} ${e.blob} A\t${e.path}`;
+const octo = (w, list, opts = {}) => land(w, list, undefined, { shape: 'octopus', ...opts });
+
+test('onetree: the shape is a constant, octopus by default (chain the fallback); an unknown shape is refused', () => {
+  assert.equal(LBP_MOD.SHAPE, 'octopus');
+  assert.deepEqual(LBP_MOD.SHAPES, ['octopus', 'chain']);
+  const w = world(); const before = rg(w, ['rev-parse', 'main']); const a = unit(pr(w, add())), b = unit(pr(w, add()));
+  const dir = mkdtempSync(join(w.root, 'store-'));
+  const parentsOf = (sha) => rg(w, ['rev-list', '--parents', '-n', '1', sha]).split(' ').slice(1);
+  runAny({ dir, remote: w.remote, listJson: JSON.stringify([a, b]), parentsOf, log: () => {}, waitMs: () => 0 });   // no shape given
+  assert.deepEqual(rg(w, ['rev-list', '--parents', '-n', '1', 'main']).split(' ').slice(1), [before, a.head, b.head]);
+  assert.throws(() => land(w, [unit(pr(w, add()))], undefined, { shape: 'squash' }), /no such shape/);
+});
+
+test('octopus: every per-head reason is the chain\'s (a second file left out, a moved head left out, the rest land)', () => {
+  const byShape = {}; let m;
+  for (const shape of ['chain', ...SHAPED]) { const w = world(); m = mixed(w); byShape[shape] = land(w, m.list, undefined, { shape }).res; }
+  for (const shape of SHAPED) assert.deepEqual(byShape[shape], byShape.chain, shape);
+  assert.deepEqual(byShape.octopus.map((r) => r.landed), [true, true, true, false, false, false, false, false, true]);
+  assert.equal(why(byShape.octopus, m.second.pr), 'the head changes more than one file');
+  assert.match(why(byShape.octopus, m.movedEntry.pr), /head moved after the check|could not be read/);
+});
+
+test('octopus: one octopus over our one-parent commit; every merged head a parent and on main; a message-refused head NOT a parent, its file lands, its PR stays open; the tree diff is exactly the files', () => {
+  const w = world(); const before = rg(w, ['rev-parse', 'main']); const { merged, ours, list } = mixed(w);
+  const { res, text, main } = octo(w, list);
+  assert.equal(rg(w, ['rev-list', '--count', '--first-parent', `${before}..${main}`]), '2');
+  const mine = rg(w, ['rev-parse', `${main}^1`]);
+  assert.deepEqual(rg(w, ['rev-list', '--parents', '-n', '1', mine]).split(' ').slice(1), [before]);
+  assert.deepEqual(rg(w, ['diff-tree', '-r', '--no-renames', '--raw', '--full-index', before, mine]).split('\n'), ours.map(fileLine));
+  assert.equal(rg(w, ['log', '-1', '--format=%an|%cn|%s', mine]), ours.length === 1 ? `pequalnp|pequalnp|Land ${ours[0].step} (#${ours[0].pr}) by ${ours[0].login}` : `pequalnp|pequalnp|Land ${ours.length} proofs by our commit`);
+  assert.deepEqual(rg(w, ['rev-list', '--parents', '-n', '1', main]).split(' ').slice(1), [mine, ...merged.map((e) => e.head)]);
+  for (const e of merged) rg(w, ['merge-base', '--is-ancestor', e.head, main]);
+  for (const e of ours) assert.throws(() => rg(w, ['merge-base', '--is-ancestor', e.head, main]));
+  assert.deepEqual(rg(w, ['diff-tree', '-r', '--no-renames', '--raw', '--full-index', before, main]).split('\n').sort(), [...merged, ...ours].map(fileLine).sort());
+  assert.equal(rg(w, ['log', '-1', '--format=%an|%cn|%s', main]), `pequalnp|pequalnp|Land ${merged.length} proofs`);
+  assert.doesNotMatch(rg(w, ['log', `${before}..${main}`, '--first-parent', '--format=%B']), /two|lines|Prove/);   // nothing of a head's message
+  assert.deepEqual(res.find((r) => r.pr === ours[0].pr), { pr: ours[0].pr, landed: true, ours: 'the commit message is more than one line' });
+  assert.match(text, new RegExp(`^landed #${ours[0].pr} by our commit: its pull request stays open$`, 'm'));
+});
+
+test('octopus: two heads on one path are BOTH left out; one pull request named twice is BOTH left out; the others land', () => {
+  const w = world(); const a = unit(pr(w, add())), good = unit(pr(w, add()));
+  const samePath = { ...unit(pr(w, add())), path: a.path, blob: a.blob };
+  const p = unit(pr(w, add())); const pAgain = { ...p, step: 'L-meta-77' };
+  const { res, main } = octo(w, [a, samePath, good, p, pAgain]);
+  assert.deepEqual(res.map((r) => why(res, r.pr) && r.landed), [false, false, true, false, false]);
+  for (const r of [a, samePath, p]) assert.equal(why(res, r.pr), 'the list names this path or pull request twice');
+  assert.equal(rg(w, ['ls-tree', '--name-only', main, '--', a.path]), '');
+  rg(w, ['merge-base', '--is-ancestor', good.head, main]);
+});
+
+test('octopus: one step at two paths is BOTH left out, value files of one step (different k) too (ogchecker-1 case 2); a lone step lands', () => {
+  const w = world(); const first = pr(w, add(), { step: 'L-meta-50' }), later = pr(w, add(), { step: 'L-meta-50' });
+  const V = (k) => (work) => { const f = `lean/PEqualNP/Outside/V_meta_9__k${k}.lean`; writeFileSync(join(work, f), `theorem v${k} : True := trivial\n`); g(work, ['add', f]); g(work, ['commit', '-q', '-m', `Value ${k}`]); return f; };
+  const v1 = pr(w, V(1)), v2 = pr(w, V(2));
+  const lone = pr(w, add(), { step: 'L-meta-51' });
+  const { res } = octo(w, [first, later, v1, v2, lone]);
+  for (const e of [first, later, v1, v2]) assert.equal(why(res, e.pr), 'the list names this step twice');
+  assert.equal(why(res, lone.pr), 'landed');
+});
+
+test('octopus: a refused push (a hook): nothing lands, nothing is reported landed, main unchanged', () => {
+  const w = world(); const e = unit(pr(w, add())); const o = unit(pr(w, add('a\nb')));
+  const before = rg(w, ['rev-parse', 'main']); hookAlways(w);
+  const lines = []; const dir = mkdtempSync(join(w.root, 'store-'));
+  const parentsOf = (sha) => rg(w, ['rev-list', '--parents', '-n', '1', sha]).split(' ').slice(1);
+  assert.throws(() => runAny({ dir, remote: w.remote, listJson: JSON.stringify([e, o]), parentsOf, log: (s) => lines.push(s), waitMs: () => 0, shape: 'octopus' }), /refused, not as a fast-forward/);
+  assert.doesNotMatch(lines.join('\n'), /^landed #/m);
+  assert.match(lines.join('\n'), new RegExp(`^in the chain #${e.pr}$`, 'm'));
+  assert.equal(rg(w, ['rev-parse', 'main']), before);
+});
+
+for (const shape of SHAPED) test(`${shape}: a rebuild on a moved main fetches no head again; a path main gained meanwhile is left out; the tree diff is exactly the files`, () => {
+  const w = world(); const list = Array.from({ length: 30 }, () => unit(pr(w, add())));
+  const e = list[7];
+  const samePath = () => { g(w.work, ['checkout', '-q', 'main']); g(w.work, ['pull', '-q', '--ff-only', 'origin', 'main']); writeFileSync(join(w.work, e.path), 'theorem other : True := trivial\n'); g(w.work, ['add', e.path]); g(w.work, ['commit', '-qm', 'same path by the squash path']); g(w.work, ['push', '-q', 'origin', 'main']); };
+  const trace = join(w.root, 'trace'); process.env.GIT_TRACE = trace;
+  let out;
+  try { out = land(w, list, undefined, { shape, beforePush: (a) => { if (a === 1) samePath(); } }); } finally { delete process.env.GIT_TRACE; }
+  const t = readFileSync(trace, 'utf8');
+  assert.equal((t.match(/trace: built-in: git ls-remote /g) || []).length, 2);   // each attempt still reads every pull request head
+  assert.equal((t.match(/trace: built-in: git fetch .*refs\/land\/pr\//g) || []).length, Math.ceil(30 / LBP_MOD.FETCH_CHUNK));   // attempt 1 only
+  assert.equal((t.match(/trace: built-in: git merge-tree /g) || []).length, 0);
+  assert.match(out.text, /attempt 1: tip [0-9a-f]{10}: refused, not a fast-forward[\s\S]*attempt 2: tip [0-9a-f]{10}: pushed/);
+  assert.equal(why(out.res, e.pr), 'the path already exists on main');
+  const rest = list.filter((x) => x !== e);
+  for (const x of rest) assert.equal(why(out.res, x.pr), 'landed');
+  const moved = rg(w, ['rev-parse', `${out.main}^1`]);
+  assert.equal(rg(w, ['log', '-1', '--format=%s', moved]), 'same path by the squash path');
+  assert.deepEqual(rg(w, ['diff-tree', '-r', '--no-renames', '--raw', '--full-index', moved, out.main]).split('\n').sort(), rest.map(fileLine).sort());
+});
+
+// ---- OPTION (a) (redteam-1's refusal of 6b0dcab2) and pnp-red's conditions (a) and (c), production defaults ----
+const ENTRY_RE = /^(landed|in the chain|left out) #([1-9][0-9]{0,6})(?:: (.{1,200}))?$/;   // the live driver's ENTRY, full match
+const prod = (w, list, opts = {}) => {
+  const lines = []; const dir = mkdtempSync(join(w.root, 'store-'));
+  const parentsOf = (sha) => g(w.root, ['--git-dir', w.remote, 'rev-list', '--parents', '-n', '1', sha]).split(' ').slice(1);
+  const res = runAny({ dir, remote: w.remote, listJson: JSON.stringify(list), parentsOf, log: (s) => lines.push(...s.split('\n')), waitMs: () => 0, ...opts });
+  return { res, lines, main: g(w.root, ['--git-dir', w.remote, 'rev-parse', 'main']) };
+};
+let optN = 81000;
+const stepOf = (w, make = add()) => pr(w, make, { step: `L-meta-${++optN}` });
+test('option a: OUR_COMMIT is off; a message-refused head is LEFT OUT with its message reason; every entry line is the driver grammar', () => {
+  assert.equal(OUR_COMMIT, false);
+  const w = world(); const before = g(w.root, ['--git-dir', w.remote, 'rev-parse', 'main']);
+  const goods = [stepOf(w), stepOf(w), stepOf(w)];
+  const multi = stepOf(w, add('Prove a step\n\nCo-authored-by: X <x@y.z>'));
+  const { res, lines, main } = prod(w, [goods[0], multi, goods[1], goods[2]]);
+  assert.deepEqual(res.find((r) => r.pr === multi.pr), { pr: multi.pr, landed: false, why: 'the commit message is more than one line' });
+  for (const e of goods) assert.equal(why(res, e.pr), 'landed');
+  const entry = lines.filter((l) => /^(landed|in the chain|left out) /.test(l));
+  for (const l of entry) { const m = ENTRY_RE.exec(l); assert.ok(m, `not the driver grammar: ${l}`); assert.equal(m[1] === 'left out', Boolean(m[3]), l); }
+  assert.equal(entry.filter((l) => l.startsWith('in the chain')).length, 3);
+  assert.equal(entry.filter((l) => l.startsWith('landed')).length, 3);
+  assert.deepEqual(entry.filter((l) => l.startsWith('left out')), [`left out #${multi.pr}: the commit message is more than one line`]);
+  assert.ok(lines.includes('pushed: these heads are on main'));
+  assert.equal(g(w.root, ['--git-dir', w.remote, 'ls-tree', '--name-only', main, '--', multi.path]), '');
+  assert.throws(() => g(w.root, ['--git-dir', w.remote, 'merge-base', '--is-ancestor', multi.head, main]));
+  assert.deepEqual(g(w.root, ['--git-dir', w.remote, 'rev-list', '--parents', '-n', '1', main]).split(' ').slice(1), [before, ...goods.map((e) => e.head)]);
+});
+test('option a: ourCommit: true is honoured only in the suite (file transport); production cannot turn it on by argument alone', () => {
+  const w = world(); const multi = stepOf(w, add('a\nb'));
+  process.env.LAND_TEST_FILE_TRANSPORT = '1';
+  assert.equal(prod(w, [multi], { ourCommit: true }).res[0].ours, 'the commit message is more than one line');
+});
+test('condition c: a folder on main at an entry path, or an entry under another entry path, leaves THAT entry out; the batch lands', () => {
+  const w = world();
+  const e = stepOf(w), good = stepOf(w);
+  writeFileSync(join(w.work, 'README'), 'x\n');
+  mkdirSync(join(w.work, e.path), { recursive: true }); writeFileSync(join(w.work, e.path, 'inner'), 'x\n');
+  g(w.work, ['add', '-A']); g(w.work, ['commit', '-qm', 'a folder named like a proof file']); g(w.work, ['push', '-q', 'origin', 'main']);
+  const { res } = prod(w, [e, good]);
+  assert.equal(res.find((r) => r.pr === e.pr).landed, false);
+  assert.match(why(res, e.pr), /the path already exists on main|clashes/);
+  assert.equal(why(res, good.pr), 'landed');
+});
+test(`condition a: at most MAX_PARENTS (${MAX_PARENTS}) heads land in one push; the rest are left out and go back`, () => {
+  const w = world(); const list = Array.from({ length: MAX_PARENTS + 2 }, () => stepOf(w));
+  const { res, lines, main } = prod(w, list);
+  assert.equal(res.filter((r) => r.landed).length, MAX_PARENTS);
+  for (const r of res.slice(MAX_PARENTS)) assert.equal(r.why, `the batch is full: at most ${MAX_PARENTS} heads land in one push`);
+  assert.equal(g(w.root, ['--git-dir', w.remote, 'rev-list', '--parents', '-n', '1', main]).split(' ').length, MAX_PARENTS + 2);
+  for (const l of lines.filter((x) => /^(landed|in the chain|left out) /.test(x))) assert.ok(ENTRY_RE.test(l), l);
 });
