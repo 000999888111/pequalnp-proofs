@@ -229,7 +229,10 @@ export function run({ dir, remote, listJson, extraNames, auth, parentsOf, log = 
   const git = gitIn(dir, auth);
   git(['init', '-q', '--bare', '.']);
   git(['remote', 'add', 'origin', remote]);
-  const fetchMain = () => { git(['fetch', '-q', '--no-tags', '--no-recurse-submodules', 'origin', '+refs/heads/main:refs/land/main']); return git(['rev-parse', 'refs/land/main']); };
+  // (30 Nov 00:2xZ) main's first fetch into the empty store is the whole repository (80,000+ files): the default 120 s
+  // limit killed trial five at exactly 120 s ('spawnSync git ETIMEDOUT'), with fifty heads chosen and none read yet. Ten minutes,
+  // inside the job's own limit; a later fetch of main (a retry) is small.
+  const fetchMain = () => { git(['fetch', '-q', '--no-tags', '--no-recurse-submodules', 'origin', '+refs/heads/main:refs/land/main'], { timeout: 600000 }); return git(['rev-parse', 'refs/land/main']); };
   let tip0 = fetchMain();
   const began = Date.now(); let remoteRetries = 0;
   // A head is fetched only after its parent, read through the API, is shown to be on main: such a head brings one
