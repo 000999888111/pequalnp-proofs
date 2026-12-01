@@ -1,0 +1,1836 @@
+import PEqualNP.Defs
+
+/-!
+This seven-input table has a ten-gate circuit. A controlling setting of input 0
+saves two gates, and then setting essential input 3 to false saves one more.
+Both resulting tables are 0xfec8f000, whose five-input frontier excludes six gates.
+The gate elimination, relabeling and frontier machinery are adapted from
+Petr Kozorezov’s Apache-2.0 proof L_meta_10658 and from L_meta_10980.
+-/
+
+-- Adapted from PEqualNP/Outside/L_meta_10658.lean (Apache-2.0).
+-- Omit its unrelated support-cardinality bound and use only the listed dependencies.
+namespace PEqualNP.Outside.V_meta_107972__k10_aux.Cofactor
+open PEqualNP.MetaComplexity PEqualNP.CircuitLowerBounds
+
+def wiresFrom (gs : List Gate) (w : List Bool) : List Bool :=
+  gs.foldl (fun w g => w ++ [g.op.eval (g.inputs.map fun i => w.getD i false)]) w
+
+theorem wires_eq (C : Circuit) (x : List Bool) : C.wires x = wiresFrom C.gates x := rfl
+
+theorem wiresFrom_append (gs gs' : List Gate) (w : List Bool) :
+    wiresFrom (gs ++ gs') w = wiresFrom gs' (wiresFrom gs w) := by
+  simp [wiresFrom, List.foldl_append]
+
+theorem wiresFrom_start (gs : List Gate) : ∀ w : List Bool,
+    ∃ t : List Bool, wiresFrom gs w = w ++ t ∧ t.length = gs.length := by
+  induction gs with
+  | nil => intro w; exact ⟨[], by simp [wiresFrom], rfl⟩
+  | cons g gs ih =>
+    intro w
+    obtain ⟨t, ht, hl⟩ := ih (w ++ [g.op.eval (g.inputs.map fun i => w.getD i false)])
+    refine ⟨g.op.eval (g.inputs.map fun i => w.getD i false) :: t, ?_, by simp [hl]⟩
+    have : wiresFrom (g :: gs) w
+        = wiresFrom gs (w ++ [g.op.eval (g.inputs.map fun i => w.getD i false)]) := rfl
+    rw [this, ht]; simp
+
+theorem length_wiresFrom (gs : List Gate) (w : List Bool) :
+    (wiresFrom gs w).length = w.length + gs.length := by
+  obtain ⟨t, ht, hl⟩ := wiresFrom_start gs w
+  rw [ht]; simp [hl]
+
+theorem getD_wiresFrom (gs : List Gate) (w : List Bool) (i : ℕ) (h : i < w.length) :
+    (wiresFrom gs w).getD i false = w.getD i false := by
+  obtain ⟨t, ht, _⟩ := wiresFrom_start gs w
+  rw [ht, List.getD_append _ _ _ _ h]
+
+def Ok (g : Gate) : Prop :=
+  g.op ∈ ({GateOp.and, GateOp.or, GateOp.not} : Set GateOp) ∧ g.inputs.length ≤ 2
+
+variable {n : ℕ}
+
+theorem getD_snoc_ne {α : Type} (L : List α) (S d : α) (j : ℕ) (h : j ≠ L.length) :
+    (L ++ [S]).getD j d = L.getD j d := by
+  by_cases hj : j < L.length
+  · exact List.getD_append _ _ _ _ hj
+  · rw [List.getD_eq_default _ _ (by simp; omega), List.getD_eq_default _ _ (by omega)]
+
+theorem getD_snoc_eq {α : Type} (L : List α) (S d : α) : (L ++ [S]).getD L.length d = S := by
+  simp
+
+def gateSupp (L : List (Finset (Fin n))) (g : Gate) : Finset (Fin n) :=
+  (g.inputs.map fun a => L.getD a ∅).foldr (· ∪ ·) ∅
+
+theorem mem_foldr_union (l : List ℕ) (F : ℕ → Finset (Fin n)) (i : Fin n) :
+    i ∈ (l.map F).foldr (· ∪ ·) ∅ ↔ ∃ a ∈ l, i ∈ F a := by
+  induction l with
+  | nil => simp
+  | cons b l ih => simp [ih]
+
+theorem mem_gateSupp (L : List (Finset (Fin n))) (g : Gate) (i : Fin n) :
+    i ∈ gateSupp L g ↔ ∃ a ∈ g.inputs, i ∈ L.getD a ∅ :=
+  mem_foldr_union _ _ _
+
+def suppsFrom (gs : List Gate) (L : List (Finset (Fin n))) : List (Finset (Fin n)) :=
+  gs.foldl (fun L g => L ++ [gateSupp L g]) L
+
+def inputSupps (n : ℕ) : List (Finset (Fin n)) := List.ofFn fun i : Fin n => {i}
+
+def Agree (x y : Fin n → Bool) (L : List (Finset (Fin n))) (w w' : List Bool) : Prop :=
+  L.length = w.length ∧ w.length = w'.length ∧
+    ∀ j : ℕ, (∀ i ∈ L.getD j ∅, x i = y i) → w.getD j false = w'.getD j false
+
+theorem agree_wiresFrom (x y : Fin n → Bool) (gs : List Gate) :
+    ∀ (L : List (Finset (Fin n))) (w w' : List Bool), Agree x y L w w' →
+      Agree x y (suppsFrom gs L) (wiresFrom gs w) (wiresFrom gs w') := by
+  induction gs with
+  | nil => intro L w w' h; exact h
+  | cons g gs ih =>
+    intro L w w' h
+    obtain ⟨h1, h2, h3⟩ := h
+    apply ih (L ++ [gateSupp L g])
+      (w ++ [g.op.eval (g.inputs.map fun i => w.getD i false)])
+      (w' ++ [g.op.eval (g.inputs.map fun i => w'.getD i false)])
+    refine ⟨by simp [h1], by simp [h2], ?_⟩
+    intro j hj
+    by_cases hjl : j = L.length
+    · subst hjl
+      rw [getD_snoc_eq] at hj
+      rw [h1, getD_snoc_eq, h2, getD_snoc_eq]
+      congr 1
+      apply List.map_congr_left
+      intro a ha
+      exact h3 a (fun i hi => hj i ((mem_gateSupp L g i).2 ⟨a, ha, hi⟩))
+    · rw [getD_snoc_ne _ _ _ _ hjl] at hj
+      rw [getD_snoc_ne _ _ _ _ (by omega), getD_snoc_ne _ _ _ _ (by omega)]
+      exact h3 j hj
+
+theorem agree_inputs (x y : Fin n → Bool) :
+    Agree x y (inputSupps n) (List.ofFn x) (List.ofFn y) := by
+  refine ⟨by simp [inputSupps], by simp, ?_⟩
+  intro j hj
+  by_cases hjn : j < n
+  · have hx : x ⟨j, hjn⟩ = y ⟨j, hjn⟩ := hj _ (by simp [inputSupps, hjn])
+    simp [hjn, hx]
+  · rw [List.getD_eq_default _ _ (by simp; omega), List.getD_eq_default _ _ (by simp; omega)]
+
+
+def normGate (g : Gate) : Gate :=
+  match g.op with
+  | GateOp.not => ⟨GateOp.not, g.inputs.take 1⟩
+  | _ => g
+
+theorem normGate_eval (g : Gate) (F : ℕ → Bool) :
+    (normGate g).op.eval ((normGate g).inputs.map F) = g.op.eval (g.inputs.map F) := by
+  obtain ⟨op, inputs⟩ := g
+  cases op <;> simp only [normGate]
+  cases inputs <;> simp [GateOp.eval]
+
+def NOk (g : Gate) : Prop := Ok g ∧ (g.op = GateOp.not → g.inputs.length ≤ 1)
+
+theorem normGate_nok (g : Gate) (h : Ok g) : NOk (normGate g) := by
+  obtain ⟨op, inputs⟩ := g
+  obtain ⟨hop, hlen⟩ := h
+  rcases hop with h | h | h
+  · have : op = GateOp.and := h
+    subst this; exact ⟨⟨Or.inl rfl, hlen⟩, by simp [normGate]⟩
+  · have : op = GateOp.or := h
+    subst this; exact ⟨⟨Or.inr (Or.inl rfl), hlen⟩, by simp [normGate]⟩
+  · have : op = GateOp.not := h
+    subst this
+    refine ⟨⟨Or.inr (Or.inr rfl), ?_⟩, fun _ => ?_⟩ <;> simp [normGate] <;> omega
+
+theorem wiresFrom_norm (gs : List Gate) : ∀ w : List Bool,
+    wiresFrom (gs.map normGate) w = wiresFrom gs w := by
+  induction gs with
+  | nil => intro w; rfl
+  | cons g gs ih =>
+    intro w
+    have s1 : wiresFrom ((g :: gs).map normGate) w = wiresFrom (gs.map normGate)
+        (w ++ [(normGate g).op.eval ((normGate g).inputs.map fun i => w.getD i false)]) := rfl
+    have s2 : wiresFrom (g :: gs) w
+        = wiresFrom gs (w ++ [g.op.eval (g.inputs.map fun i => w.getD i false)]) := rfl
+    rw [s1, s2, normGate_eval, ih]
+
+inductive Stat : Type
+  | const (c : Bool)
+  | wire (j : ℕ)
+
+def Stat.val (w : List Bool) : Stat → Bool
+  | Stat.const c => c
+  | Stat.wire j => w.getD j false
+
+def Stat.Valid (m : ℕ) : Stat → Prop
+  | Stat.const _ => True
+  | Stat.wire j => j < m
+
+def simpNot (m : ℕ) : List Stat → Option Gate × Stat
+  | [] => (none, Stat.const true)
+  | Stat.const c :: _ => (none, Stat.const (!c))
+  | Stat.wire j :: _ => (some ⟨GateOp.not, [j]⟩, Stat.wire m)
+
+def simpAnd (m : ℕ) : List Stat → Option Gate × Stat
+  | [] => (none, Stat.const true)
+  | [Stat.const c] => (none, Stat.const c)
+  | [Stat.wire j] => (none, Stat.wire j)
+  | [Stat.const c, Stat.const d] => (none, Stat.const (c && d))
+  | [Stat.const c, Stat.wire j] => (none, bif c then Stat.wire j else Stat.const false)
+  | [Stat.wire j, Stat.const c] => (none, bif c then Stat.wire j else Stat.const false)
+  | [Stat.wire j, Stat.wire k] => (some ⟨GateOp.and, [j, k]⟩, Stat.wire m)
+  | _ => (none, Stat.const false)
+
+def simpOr (m : ℕ) : List Stat → Option Gate × Stat
+  | [] => (none, Stat.const false)
+  | [Stat.const c] => (none, Stat.const c)
+  | [Stat.wire j] => (none, Stat.wire j)
+  | [Stat.const c, Stat.const d] => (none, Stat.const (c || d))
+  | [Stat.const c, Stat.wire j] => (none, bif c then Stat.const true else Stat.wire j)
+  | [Stat.wire j, Stat.const c] => (none, bif c then Stat.const true else Stat.wire j)
+  | [Stat.wire j, Stat.wire k] => (some ⟨GateOp.or, [j, k]⟩, Stat.wire m)
+  | _ => (none, Stat.const false)
+
+def simplify (op : GateOp) (m : ℕ) (ins : List Stat) : Option Gate × Stat :=
+  match op with
+  | GateOp.and => simpAnd m ins
+  | GateOp.or => simpOr m ins
+  | GateOp.not => simpNot m ins
+  | _ => (none, Stat.const false)
+
+theorem simplify_ok (op : GateOp) (m : ℕ) (ins : List Stat) :
+    ∀ g ∈ (simplify op m ins).1, Ok g := by
+  intro g hg
+  cases op <;> simp only [simplify] at hg
+  · rcases ins with _ | ⟨a, _ | ⟨b, _ | ⟨c, l⟩⟩⟩ <;> (try cases a) <;> (try cases b) <;>
+      simp [simpAnd] at hg <;> (subst hg; simp [Ok])
+  · rcases ins with _ | ⟨a, _ | ⟨b, _ | ⟨c, l⟩⟩⟩ <;> (try cases a) <;> (try cases b) <;>
+      simp [simpOr] at hg <;> (subst hg; simp [Ok])
+  · rcases ins with _ | ⟨a, l⟩ <;> (try cases a) <;>
+      simp [simpNot] at hg <;> (subst hg; simp [Ok])
+  · simp at hg
+  · simp at hg
+
+theorem simplify_count (op : GateOp) (m : ℕ) (ins : List Stat)
+    (hop : op = GateOp.and ∨ op = GateOp.or ∨ op = GateOp.not) (hlen : ins.length ≤ 2)
+    (hnot : op = GateOp.not → ins.length ≤ 1) (hc : ∃ c, Stat.const c ∈ ins) :
+    (simplify op m ins).1 = none := by
+  obtain ⟨c, hc⟩ := hc
+  rcases hop with rfl | rfl | rfl
+  · rcases ins with _ | ⟨a, _ | ⟨b, _ | ⟨d, l⟩⟩⟩ <;> (try cases a) <;> (try cases b) <;>
+      simp_all [simplify, simpAnd]
+  · rcases ins with _ | ⟨a, _ | ⟨b, _ | ⟨d, l⟩⟩⟩ <;> (try cases a) <;> (try cases b) <;>
+      simp_all [simplify, simpOr]
+  · have := hnot rfl
+    rcases ins with _ | ⟨a, _ | ⟨b, l⟩⟩ <;> (try cases a) <;> simp_all [simplify, simpNot]
+
+theorem simplify_sound (op : GateOp) (hop : op = GateOp.and ∨ op = GateOp.or ∨ op = GateOp.not)
+    (w : List Bool) (ins : List Stat) (hlen : ins.length ≤ 2)
+    (hv : ∀ s ∈ ins, s.Valid w.length) :
+    ((simplify op w.length ins).2).Valid (w.length + (simplify op w.length ins).1.toList.length) ∧
+    ((simplify op w.length ins).2).val (wiresFrom (simplify op w.length ins).1.toList w)
+      = op.eval (ins.map (Stat.val w)) := by
+  rcases hop with rfl | rfl | rfl
+  · rcases ins with _ | ⟨a, _ | ⟨b, _ | ⟨d, l⟩⟩⟩
+    · simp [simplify, simpAnd, Stat.Valid, Stat.val, GateOp.eval]
+    · cases a <;> simp_all [simplify, simpAnd, Stat.Valid, Stat.val, GateOp.eval, wiresFrom]
+    · cases a <;> cases b <;> (try rename_i c e; cases c) <;> (try cases e) <;>
+        simp_all [simplify, simpAnd, Stat.Valid, Stat.val, GateOp.eval, wiresFrom]
+    · simp at hlen
+  · rcases ins with _ | ⟨a, _ | ⟨b, _ | ⟨d, l⟩⟩⟩
+    · simp [simplify, simpOr, Stat.Valid, Stat.val, GateOp.eval]
+    · cases a <;> simp_all [simplify, simpOr, Stat.Valid, Stat.val, GateOp.eval, wiresFrom]
+    · cases a <;> cases b <;> (try rename_i c e; cases c) <;> (try cases e) <;>
+        simp_all [simplify, simpOr, Stat.Valid, Stat.val, GateOp.eval, wiresFrom]
+    · simp at hlen
+  · rcases ins with _ | ⟨a, l⟩
+    · simp [simplify, simpNot, Stat.Valid, Stat.val, GateOp.eval]
+    · cases a <;> simp_all [simplify, simpNot, Stat.Valid, Stat.val, GateOp.eval, wiresFrom]
+
+def elimStep (n : ℕ) (acc : List Stat × List Gate) (g : Gate) : List Stat × List Gate :=
+  (acc.1 ++ [(simplify g.op (n + acc.2.length)
+      (g.inputs.map fun i => acc.1.getD i (Stat.const false))).2],
+    acc.2 ++ (simplify g.op (n + acc.2.length)
+      (g.inputs.map fun i => acc.1.getD i (Stat.const false))).1.toList)
+
+def elim (n : ℕ) (gs : List Gate) (acc : List Stat × List Gate) : List Stat × List Gate :=
+  gs.foldl (elimStep n) acc
+
+theorem getD_snoc_len {α : Type} (L : List α) (S d : α) (k : ℕ) (h : L.length = k) :
+    (L ++ [S]).getD k d = S := by
+  subst h; simp
+
+theorem elim_getD (n k : ℕ) (d : Stat) (gs : List Gate) : ∀ acc : List Stat × List Gate,
+    k < acc.1.length → (elim n gs acc).1.getD k d = acc.1.getD k d := by
+  induction gs with
+  | nil => intro acc _; rfl
+  | cons g gs ih =>
+    intro acc hk
+    have h3 : elim n (g :: gs) acc = elim n gs (elimStep n acc g) := rfl
+    rw [h3, ih (elimStep n acc g) (by simp [elimStep]; omega)]
+    exact getD_snoc_ne _ _ _ _ (by omega)
+
+theorem toList_length_le {α : Type} (o : Option α) : o.toList.length ≤ 1 := by
+  cases o <;> simp
+
+theorem elim_ok (n : ℕ) (gs : List Gate) : ∀ acc : List Stat × List Gate,
+    (∀ g ∈ acc.2, Ok g) → ∀ g ∈ (elim n gs acc).2, Ok g := by
+  induction gs with
+  | nil => intro acc h; exact h
+  | cons g gs ih =>
+    intro acc h
+    apply ih (elimStep n acc g)
+    intro g' hg'
+    rcases List.mem_append.1 hg' with h1 | h1
+    · exact h g' h1
+    · exact simplify_ok _ _ _ g' (by simpa using h1)
+
+theorem elim_len (n : ℕ) (gs : List Gate) : ∀ acc : List Stat × List Gate,
+    (elim n gs acc).2.length ≤ acc.2.length + gs.length := by
+  induction gs with
+  | nil => intro acc; simp [elim]
+  | cons g gs ih =>
+    intro acc
+    have h1 := ih (elimStep n acc g)
+    have h2 : (elimStep n acc g).2.length ≤ acc.2.length + 1 := by
+      simp only [elimStep, List.length_append]
+      have := toList_length_le (simplify g.op (n + acc.2.length)
+        (g.inputs.map fun i => acc.1.getD i (Stat.const false))).1
+      omega
+    have h3 : elim n (g :: gs) acc = elim n gs (elimStep n acc g) := rfl
+    rw [h3, List.length_cons]; omega
+
+theorem elim_len_lt (n k : ℕ) (gs : List Gate) : ∀ acc : List Stat × List Gate,
+    (∀ g ∈ gs, NOk g) → k < acc.1.length → (∃ c, acc.1.getD k (Stat.const false) = Stat.const c) →
+    (∃ g ∈ gs, k ∈ g.inputs) → (elim n gs acc).2.length + 1 ≤ acc.2.length + gs.length := by
+  induction gs with
+  | nil => intro acc _ _ _ h; obtain ⟨g, hg, _⟩ := h; simp at hg
+  | cons g gs ih =>
+    intro acc hok hk hc hex
+    have h3 : elim n (g :: gs) acc = elim n gs (elimStep n acc g) := rfl
+    rw [h3, List.length_cons]
+    by_cases hkg : k ∈ g.inputs
+    · obtain ⟨c, hc⟩ := hc
+      have hnok := hok g List.mem_cons_self
+      have hnone : (simplify g.op (n + acc.2.length)
+          (g.inputs.map fun i => acc.1.getD i (Stat.const false))).1 = none := by
+        apply simplify_count
+        · exact hnok.1.1
+        · simpa using hnok.1.2
+        · intro h; simpa using hnok.2 h
+        · exact ⟨c, List.mem_map.2 ⟨k, hkg, hc⟩⟩
+      have h2 : (elimStep n acc g).2.length = acc.2.length := by
+        show (acc.2 ++ (simplify g.op (n + acc.2.length)
+          (g.inputs.map fun i => acc.1.getD i (Stat.const false))).1.toList).length = _
+        rw [hnone]; simp
+      have := elim_len n gs (elimStep n acc g)
+      omega
+    · have hex' : ∃ g' ∈ gs, k ∈ g'.inputs := by
+        obtain ⟨g', hg', hk'⟩ := hex
+        rcases List.mem_cons.1 hg' with rfl | h
+        · exact absurd hk' hkg
+        · exact ⟨g', h, hk'⟩
+      have h1 := ih (elimStep n acc g) (fun g' hg' => hok g' (List.mem_cons_of_mem _ hg'))
+        (by simp [elimStep]; omega)
+        (by
+          obtain ⟨c, hc⟩ := hc
+          refine ⟨c, ?_⟩
+          simp only [elimStep]
+          rw [getD_snoc_ne _ _ _ _ (by omega)]; exact hc)
+        hex'
+      have h2 : (elimStep n acc g).2.length ≤ acc.2.length + 1 := by
+        simp only [elimStep, List.length_append]
+        have := toList_length_le (simplify g.op (n + acc.2.length)
+          (g.inputs.map fun i => acc.1.getD i (Stat.const false))).1
+        omega
+      omega
+
+theorem Stat.valid_mono {m m' : ℕ} (h : m ≤ m') : ∀ s : Stat, s.Valid m → s.Valid m'
+  | Stat.const _, _ => trivial
+  | Stat.wire _, hj => lt_of_lt_of_le hj h
+
+theorem Stat.val_append (w t : List Bool) : ∀ s : Stat, s.Valid w.length →
+    s.val (w ++ t) = s.val w
+  | Stat.const _, _ => rfl
+  | Stat.wire _, hj => List.getD_append _ _ _ _ hj
+
+def Inv (n : ℕ) (y : List Bool) (w : List Bool) (acc : List Stat × List Gate) : Prop :=
+  acc.1.length = w.length ∧ ∀ i : ℕ,
+    (acc.1.getD i (Stat.const false)).Valid (n + acc.2.length) ∧
+    (acc.1.getD i (Stat.const false)).val (wiresFrom acc.2 y) = w.getD i false
+
+theorem inv_elim (n : ℕ) (y : List Bool) (hy : y.length = n) (gs : List Gate) :
+    ∀ (w : List Bool) (acc : List Stat × List Gate), (∀ g ∈ gs, Ok g) → Inv n y w acc →
+      Inv n y (wiresFrom gs w) (elim n gs acc) := by
+  induction gs with
+  | nil => intro w acc _ h; exact h
+  | cons g gs ih =>
+    intro w acc hok h
+    apply ih (w ++ [g.op.eval (g.inputs.map fun i => w.getD i false)]) (elimStep n acc g)
+      (fun g' hg' => hok g' (List.mem_cons_of_mem _ hg'))
+    obtain ⟨hl, hi⟩ := h
+    set w' := wiresFrom acc.2 y with hw'
+    have lw' : w'.length = n + acc.2.length := by rw [hw', length_wiresFrom, hy]
+    set ins := g.inputs.map fun i => acc.1.getD i (Stat.const false) with hins
+    have hgok := hok g List.mem_cons_self
+    have hs := simplify_sound g.op hgok.1 w' ins (by simpa [hins] using hgok.2)
+      (by
+        intro s hs
+        obtain ⟨a, _, rfl⟩ := List.mem_map.1 hs
+        rw [lw']; exact (hi a).1)
+    rw [lw'] at hs
+    set r := simplify g.op (n + acc.2.length) ins with hr
+    have hvals : ins.map (Stat.val w') = g.inputs.map fun i => w.getD i false := by
+      rw [hins, List.map_map]
+      apply List.map_congr_left
+      intro a _
+      exact (hi a).2
+    have hnew : wiresFrom (acc.2 ++ r.1.toList) y = wiresFrom r.1.toList w' := by
+      rw [wiresFrom_append]
+    obtain ⟨t, ht, htl⟩ := wiresFrom_start r.1.toList w'
+    refine ⟨by simp [elimStep, hl], ?_⟩
+    intro i
+    show ((acc.1 ++ [r.2]).getD i (Stat.const false)).Valid (n + (acc.2 ++ r.1.toList).length) ∧
+      ((acc.1 ++ [r.2]).getD i (Stat.const false)).val (wiresFrom (acc.2 ++ r.1.toList) y) = _
+    rw [hnew, List.length_append, ← Nat.add_assoc]
+    by_cases hil : i = acc.1.length
+    · subst hil
+      rw [getD_snoc_eq, hl, getD_snoc_eq]
+      exact ⟨hs.1, by rw [hs.2, hvals]⟩
+    · rw [getD_snoc_ne _ _ _ _ hil, getD_snoc_ne _ _ _ _ (by omega)]
+      refine ⟨Stat.valid_mono (by omega) _ (hi i).1, ?_⟩
+      rw [ht, Stat.val_append _ _ _ (by rw [lw']; exact (hi i).1)]
+      exact (hi i).2
+
+def initStats (n : ℕ) (b : Bool) : List Stat :=
+  List.ofFn (fun i : Fin n => Stat.wire i) ++ [Stat.const b]
+
+theorem inv_init (n : ℕ) (b : Bool) (y : Fin n → Bool) :
+    Inv n (List.ofFn y) (List.ofFn y ++ [b]) (initStats n b, []) := by
+  refine ⟨by simp [initStats], ?_⟩
+  intro i
+  have l1 : (List.ofFn (fun i : Fin n => Stat.wire i)).length = n := by simp
+  have l2 : (List.ofFn y).length = n := by simp
+  by_cases hin : i = n
+  · subst hin
+    simp only [initStats]
+    rw [getD_snoc_len _ _ _ _ l1, getD_snoc_len _ _ _ _ l2]
+    exact ⟨trivial, rfl⟩
+  · simp only [initStats]
+    rw [getD_snoc_ne _ _ _ _ (by omega), getD_snoc_ne _ _ _ _ (by omega)]
+    by_cases hlt : i < n
+    · simp [hlt, Stat.Valid, Stat.val, wiresFrom]
+    · rw [List.getD_eq_default _ _ (by omega), List.getD_eq_default _ _ (by omega)]
+      exact ⟨trivial, rfl⟩
+
+theorem ofFn_snoc (n : ℕ) (y : Fin n → Bool) (b : Bool) :
+    List.ofFn (Fin.snoc y b : Fin (n + 1) → Bool) = List.ofFn y ++ [b] := by
+  rw [List.ofFn_succ']
+  simp
+
+theorem supp_noread (n : ℕ) (gs : List Gate) : ∀ L : List (Finset (Fin (n + 1))),
+    (∀ g ∈ gs, n ∉ g.inputs) → (∀ j : ℕ, j ≠ n → Fin.last n ∉ L.getD j ∅) →
+    ∀ j : ℕ, j ≠ n → Fin.last n ∉ (suppsFrom gs L).getD j ∅ := by
+  induction gs with
+  | nil => intro L _ h; exact h
+  | cons g gs ih =>
+    intro L hno h
+    apply ih (L ++ [gateSupp L g]) (fun g' hg' => hno g' (List.mem_cons_of_mem _ hg'))
+    intro j hj
+    by_cases hjl : j = L.length
+    · subst hjl
+      rw [getD_snoc_eq]
+      intro hmem
+      obtain ⟨a, ha, hia⟩ := (mem_gateSupp L g _).1 hmem
+      exact h a (fun e => hno g List.mem_cons_self (e ▸ ha)) hia
+    · rw [getD_snoc_ne _ _ _ _ hjl]; exact h j hj
+
+theorem inputSupps_getD (m j : ℕ) (h : j < m) :
+    (inputSupps m).getD j ∅ = {⟨j, h⟩} := by
+  simp [inputSupps, h]
+
+theorem inputSupps_noread (n : ℕ) : ∀ j : ℕ, j ≠ n →
+    Fin.last n ∉ (inputSupps (n + 1)).getD j ∅ := by
+  intro j hj
+  by_cases hlt : j < n + 1
+  · have e : (inputSupps (n + 1)).getD j ∅ = {⟨j, hlt⟩} := inputSupps_getD (n + 1) j hlt
+    rw [e, Finset.mem_singleton]
+    intro e'
+    exact hj (by have := congrArg Fin.val e'; simpa using this.symm)
+  · rw [List.getD_eq_default _ _ (by simp [inputSupps]; omega)]; simp
+
+theorem gate_elim (n : ℕ) (f : (Fin (n + 1) → Bool) → Bool) (b : Bool) (s : ℕ)
+    (hdep : ∃ x : Fin (n + 1) → Bool, f (Function.update x (Fin.last n) (!x (Fin.last n))) ≠ f x)
+    (hnc : ∃ y y' : Fin n → Bool, f (Fin.snoc y b) ≠ f (Fin.snoc y' b))
+    (h : HasCircuitSize (n + 1) f (s + 1)) :
+    HasCircuitSize n (fun y : Fin n → Bool => f (Fin.snoc y b)) s := by
+  obtain ⟨C, ok, hsz, hev⟩ := h
+  have hsz' : C.gates.length ≤ s + 1 := hsz
+  set gs := C.gates.map normGate with hgs
+  have hnok : ∀ g ∈ gs, NOk g := by
+    intro g hg
+    obtain ⟨g0, hg0, rfl⟩ := List.mem_map.1 hg
+    exact normGate_nok g0 (ok g0 hg0)
+  have hevg : ∀ x : Fin (n + 1) → Bool, (wiresFrom gs (List.ofFn x)).getD C.output false = f x := by
+    intro x
+    rw [hgs, wiresFrom_norm, ← hev x]; rfl
+  set acc := elim n gs (initStats n b, []) with hacc
+  have hinv : ∀ y : Fin n → Bool,
+      Inv n (List.ofFn y) (wiresFrom gs (List.ofFn (Fin.snoc y b : Fin (n + 1) → Bool))) acc := by
+    intro y
+    rw [ofFn_snoc]
+    exact inv_elim n _ (by simp) gs _ _ (fun g hg => (hnok g hg).1) (inv_init n b y)
+  have hval : ∀ y : Fin n → Bool,
+      (acc.1.getD C.output (Stat.const false)).val (wiresFrom acc.2 (List.ofFn y))
+        = f (Fin.snoc y b) := by
+    intro y
+    rw [((hinv y).2 C.output).2, hevg]
+  have hvalid : (acc.1.getD C.output (Stat.const false)).Valid (n + acc.2.length) := by
+    obtain ⟨y, _, _⟩ := hnc
+    exact ((hinv y).2 C.output).1
+  cases hst : acc.1.getD C.output (Stat.const false) with
+  | const c =>
+    exfalso
+    obtain ⟨y, y', hne⟩ := hnc
+    apply hne
+    rw [← hval y, ← hval y', hst]; rfl
+  | wire j =>
+    have hlen : acc.2.length ≤ s := by
+      by_cases hread : ∃ g ∈ gs, n ∈ g.inputs
+      · have := elim_len_lt n n gs (initStats n b, []) hnok (by simp [initStats])
+          ⟨b, getD_snoc_len _ _ _ _ (by simp)⟩ hread
+        rw [← hacc] at this
+        have hl : gs.length = C.gates.length := by simp [hgs]
+        simp only [List.length_nil, zero_add] at this
+        omega
+      · exfalso
+        push Not at hread
+        have hout : C.output ≠ n := by
+          intro e
+          rw [e, hacc, elim_getD n n _ gs _ (by simp [initStats])] at hst
+          have hb : (initStats n b).getD n (Stat.const false) = Stat.const b :=
+            getD_snoc_len _ _ _ _ (by simp)
+          rw [show ((initStats n b, ([] : List Gate))).1 = initStats n b from rfl, hb] at hst
+          cases hst
+        obtain ⟨x, hx⟩ := hdep
+        apply hx
+        have hns := supp_noread n gs (inputSupps (n + 1)) hread (inputSupps_noread n) C.output hout
+        have hag := (agree_wiresFrom (Function.update x (Fin.last n) (!x (Fin.last n))) x gs _ _ _
+          (agree_inputs _ _)).2.2 C.output (by
+            intro k hk
+            have : k ≠ Fin.last n := fun e => hns (e ▸ hk)
+            simp [Function.update_of_ne this])
+        rw [← hevg, ← hevg]
+        exact hag
+    refine ⟨⟨acc.2, j⟩, elim_ok n gs _ (by simp), hlen, ?_⟩
+    intro y
+    have := hval y
+    rw [hst] at this
+    exact this
+
+-- Adapted from PEqualNP/Outside/L_meta_10980.lean (Apache-2.0).
+theorem elim_cons (n : ℕ) (g : Gate) (gs : List Gate) (acc : List Stat × List Gate) :
+    elim n (g :: gs) acc = elim n gs (elimStep n acc g) := rfl
+
+theorem elim_append (n : ℕ) (pre post : List Gate) (acc : List Stat × List Gate) :
+    elim n (pre ++ post) acc = elim n post (elim n pre acc) := by
+  simp [elim, List.foldl_append]
+
+theorem elim_fst_len (n : ℕ) (gs : List Gate) : ∀ acc : List Stat × List Gate,
+    (elim n gs acc).1.length = acc.1.length + gs.length := by
+  induction gs with
+  | nil => intro acc; rfl
+  | cons g gs ih =>
+    intro acc
+    rw [elim_cons, ih]
+    simp only [elimStep, List.length_append, List.length_cons, List.length_nil]
+    omega
+
+theorem initStats_last (n : ℕ) (b : Bool) :
+    (initStats n b).getD n (Stat.const false) = Stat.const b :=
+  getD_snoc_len _ _ _ _ (by simp)
+
+theorem simplify_const (op : GateOp) (m : ℕ) (ins : List Stat)
+    (hop : op = GateOp.and ∨ op = GateOp.or ∨ op = GateOp.not) (hlen : ins.length ≤ 2)
+    (hnot : op = GateOp.not → ins.length ≤ 1) (b : Bool)
+    (hand : op = GateOp.and → b = false) (hor : op = GateOp.or → b = true)
+    (hc : Stat.const b ∈ ins) : ∃ c, (simplify op m ins).2 = Stat.const c := by
+  rcases hop with rfl | rfl | rfl
+  · have := hand rfl
+    subst this
+    rcases ins with _ | ⟨a, _ | ⟨d, _ | ⟨e, l⟩⟩⟩ <;> (try cases a) <;> (try cases d) <;>
+      simp_all [simplify, simpAnd]
+  · have := hor rfl
+    subst this
+    rcases ins with _ | ⟨a, _ | ⟨d, _ | ⟨e, l⟩⟩⟩ <;> (try cases a) <;> (try cases d) <;>
+      simp_all [simplify, simpOr]
+  · have := hnot rfl
+    rcases ins with _ | ⟨a, _ | ⟨d, l⟩⟩ <;> (try cases a) <;> simp_all [simplify, simpNot]
+
+theorem elimStep_none (n : ℕ) (acc : List Stat × List Gate) (g : Gate) (hg : NOk g) (k : ℕ)
+    (hk : k ∈ g.inputs) (c : Bool) (hc : acc.1.getD k (Stat.const false) = Stat.const c) :
+    (elimStep n acc g).2.length = acc.2.length := by
+  have hnone : (simplify g.op (n + acc.2.length)
+      (g.inputs.map fun i => acc.1.getD i (Stat.const false))).1 = none := by
+    apply simplify_count
+    · exact hg.1.1
+    · simpa using hg.1.2
+    · intro h; simpa using hg.2 h
+    · exact ⟨c, List.mem_map.2 ⟨k, hk, hc⟩⟩
+  show (acc.2 ++ (simplify g.op (n + acc.2.length)
+    (g.inputs.map fun i => acc.1.getD i (Stat.const false))).1.toList).length = _
+  rw [hnone]; simp
+
+def fixBit (g : Gate) : Bool :=
+  match g.op with
+  | GateOp.or => true
+  | _ => false
+
+theorem elimStep_const (n : ℕ) (acc : List Stat × List Gate) (g : Gate) (hg : NOk g) (k : ℕ)
+    (hk : k ∈ g.inputs) (hc : acc.1.getD k (Stat.const false) = Stat.const (fixBit g)) :
+    ∃ c, (elimStep n acc g).1.getD acc.1.length (Stat.const false) = Stat.const c := by
+  have e : (elimStep n acc g).1.getD acc.1.length (Stat.const false)
+      = (simplify g.op (n + acc.2.length)
+        (g.inputs.map fun i => acc.1.getD i (Stat.const false))).2 := getD_snoc_eq _ _ _
+  rw [e]
+  apply simplify_const _ _ _ hg.1.1 (by simpa using hg.1.2) (fun h => by simpa using hg.2 h)
+    (fixBit g)
+  · intro h; simp [fixBit, h]
+  · intro h; simp [fixBit, h]
+  · exact List.mem_map.2 ⟨k, hk, hc⟩
+
+theorem suppsFrom_append {n : ℕ} (pre post : List Gate) (L : List (Finset (Fin n))) :
+    suppsFrom (pre ++ post) L = suppsFrom post (suppsFrom pre L) := by
+  simp [suppsFrom, List.foldl_append]
+
+theorem length_suppsFrom {n : ℕ} (gs : List Gate) : ∀ L : List (Finset (Fin n)),
+    (suppsFrom gs L).length = L.length + gs.length := by
+  induction gs with
+  | nil => intro L; rfl
+  | cons g gs ih =>
+    intro L
+    have h : suppsFrom (g :: gs) L = suppsFrom gs (L ++ [gateSupp L g]) := rfl
+    rw [h, ih]
+    simp only [List.length_append, List.length_cons, List.length_nil]
+    omega
+
+theorem supp_noreadD (n : ℕ) (D : ℕ → Prop) (gs : List Gate) :
+    ∀ L : List (Finset (Fin (n + 1))),
+    (∀ g ∈ gs, ∀ a ∈ g.inputs, ¬ D a) → (∀ j : ℕ, ¬ D j → Fin.last n ∉ L.getD j ∅) →
+    ∀ j : ℕ, ¬ D j → Fin.last n ∉ (suppsFrom gs L).getD j ∅ := by
+  induction gs with
+  | nil => intro L _ h; exact h
+  | cons g gs ih =>
+    intro L hno h
+    apply ih (L ++ [gateSupp L g]) (fun g' hg' => hno g' (List.mem_cons_of_mem _ hg'))
+    intro j hj
+    by_cases hjl : j = L.length
+    · subst hjl
+      rw [getD_snoc_eq]
+      intro hmem
+      obtain ⟨a, ha, hia⟩ := (mem_gateSupp L g _).1 hmem
+      exact h a (hno g List.mem_cons_self a ha) hia
+    · rw [getD_snoc_ne _ _ _ _ hjl]; exact h j hj
+
+theorem two_saved (n : ℕ) (gs : List Gate) (hnok : ∀ g ∈ gs, NOk g) (o : ℕ)
+    (hdep : Fin.last n ∈ (suppsFrom gs (inputSupps (n + 1))).getD o ∅)
+    (hout : ∀ b c, (elim n gs (initStats n b, [])).1.getD o (Stat.const false) ≠ Stat.const c) :
+    ∃ b, (elim n gs (initStats n b, [])).2.length + 2 ≤ gs.length := by
+  have hon : o ≠ n := by
+    intro e
+    apply hout false false
+    rw [e, elim_getD n n _ gs _ (by simp [initStats])]
+    exact initStats_last n false
+  by_cases hread : ∃ g ∈ gs, n ∈ g.inputs
+  swap
+  · exfalso
+    push Not at hread
+    exact supp_noread n gs (inputSupps (n + 1)) hread (inputSupps_noread n) o hon hdep
+  obtain ⟨g, hg, hng⟩ := hread
+  obtain ⟨pre, post, rfl⟩ := List.append_of_mem hg
+  have hgn : NOk g := hnok g hg
+  have hpren : ∀ g' ∈ pre, NOk g' := fun g' h => hnok g' (List.mem_append_left _ h)
+  have hpostn : ∀ g' ∈ post, NOk g' :=
+    fun g' h => hnok g' (List.mem_append_right _ (List.mem_cons_of_mem _ h))
+  have hsplit : ∀ b, elim n (pre ++ g :: post) (initStats n b, [])
+      = elim n post (elimStep n (elim n pre (initStats n b, [])) g) :=
+    fun b => by rw [elim_append, elim_cons]
+  have hAn : ∀ b, (elim n pre (initStats n b, [])).1.getD n (Stat.const false) = Stat.const b := by
+    intro b
+    rw [elim_getD n n _ pre _ (by simp [initStats])]
+    exact initStats_last n b
+  have hAl : ∀ b, (elim n pre (initStats n b, [])).1.length = n + 1 + pre.length := by
+    intro b
+    rw [elim_fst_len]
+    simp [initStats]
+  have hA2 : ∀ b, (elim n pre (initStats n b, [])).2.length ≤ 0 + pre.length :=
+    fun b => elim_len n pre (initStats n b, [])
+  have hB2 := fun b => elimStep_none n (elim n pre (initStats n b, [])) g hgn n hng b (hAn b)
+  have hBl : ∀ b, (elimStep n (elim n pre (initStats n b, [])) g).1.length
+      = n + 1 + pre.length + 1 := by
+    intro b
+    simp [elimStep, hAl b]
+  have hBn : ∀ b, (elimStep n (elim n pre (initStats n b, [])) g).1.getD n (Stat.const false)
+      = Stat.const b := by
+    intro b
+    show ((elim n pre (initStats n b, [])).1 ++ [_]).getD n _ = _
+    rw [getD_snoc_ne _ _ _ _ (by rw [hAl b]; omega)]
+    exact hAn b
+  have hF := fun b => elim_len n post (elimStep n (elim n pre (initStats n b, [])) g)
+  have hlen : (pre ++ g :: post).length = pre.length + post.length + 1 := by
+    simp only [List.length_append, List.length_cons]; omega
+  by_cases h1 : ∃ g' ∈ pre, n ∈ g'.inputs
+  · refine ⟨false, ?_⟩
+    have a1 : (elim n pre (initStats n false, [])).2.length + 1 ≤ 0 + pre.length :=
+      elim_len_lt n n pre (initStats n false, []) hpren (by simp [initStats])
+        ⟨false, initStats_last n false⟩ h1
+    have := hF false
+    have := hB2 false
+    rw [hsplit, hlen]
+    omega
+  by_cases h2 : ∃ g' ∈ post, n ∈ g'.inputs
+  · refine ⟨false, ?_⟩
+    have a1 := elim_len_lt n n post (elimStep n (elim n pre (initStats n false, [])) g) hpostn
+      (by rw [hBl]; omega) ⟨false, hBn false⟩ h2
+    have := hA2 false
+    have := hB2 false
+    rw [hsplit, hlen]
+    omega
+  obtain ⟨c, hc⟩ := elimStep_const n (elim n pre (initStats n (fixBit g), [])) g hgn n hng
+    (hAn (fixBit g))
+  rw [hAl (fixBit g)] at hc
+  refine ⟨fixBit g, ?_⟩
+  by_cases h3 : ∃ g' ∈ post, (n + 1 + pre.length) ∈ g'.inputs
+  · have a1 := elim_len_lt n (n + 1 + pre.length) post
+      (elimStep n (elim n pre (initStats n (fixBit g), [])) g) hpostn
+      (by rw [hBl]; omega) ⟨c, hc⟩ h3
+    have := hA2 (fixBit g)
+    have := hB2 (fixBit g)
+    rw [hsplit, hlen]
+    omega
+  · exfalso
+    have hom : o ≠ n + 1 + pre.length := by
+      intro e
+      apply hout (fixBit g) c
+      rw [hsplit, e, elim_getD n _ _ post _ (by rw [hBl]; omega)]
+      exact hc
+    push Not at h1 h2 h3
+    have hs : suppsFrom (pre ++ g :: post) (inputSupps (n + 1))
+        = suppsFrom post (suppsFrom pre (inputSupps (n + 1))
+          ++ [gateSupp (suppsFrom pre (inputSupps (n + 1))) g]) := by
+      rw [suppsFrom_append]; rfl
+    rw [hs] at hdep
+    have hL := supp_noread n pre (inputSupps (n + 1)) h1 (inputSupps_noread n)
+    have hLl : (suppsFrom pre (inputSupps (n + 1))).length = n + 1 + pre.length := by
+      rw [length_suppsFrom]
+      simp [inputSupps]
+    refine supp_noreadD n (fun j => j = n ∨ j = n + 1 + pre.length) post _ ?_ ?_ o
+      (by simp [hon, hom]) hdep
+    · intro g' hg' a ha hD
+      rcases hD with rfl | rfl
+      · exact h2 g' hg' ha
+      · exact h3 g' hg' ha
+    · intro j hj
+      have hj' : j ≠ n ∧ j ≠ n + 1 + pre.length := by
+        constructor
+        · exact fun e => hj (Or.inl e)
+        · exact fun e => hj (Or.inr e)
+      rw [getD_snoc_ne _ _ _ _ (by rw [hLl]; exact hj'.2)]
+      exact hL j hj'.1
+
+theorem gate_elim_two (n : ℕ) (f : (Fin (n + 1) → Bool) → Bool) (s : ℕ)
+    (hdep : ∃ x : Fin (n + 1) → Bool, f (Function.update x (Fin.last n) (!x (Fin.last n))) ≠ f x)
+    (hnc : ∀ b : Bool, ∃ y y' : Fin n → Bool, f (Fin.snoc y b) ≠ f (Fin.snoc y' b))
+    (h : HasCircuitSize (n + 1) f s) :
+    ∃ (b : Bool) (s' : ℕ), s' + 2 ≤ s ∧
+      HasCircuitSize n (fun y : Fin n → Bool => f (Fin.snoc y b)) s' := by
+  obtain ⟨C, ok, hsz, hev⟩ := h
+  have hsz' : C.gates.length ≤ s := hsz
+  set gs := C.gates.map normGate with hgs
+  have hl : gs.length = C.gates.length := by simp [hgs]
+  have hnok : ∀ g ∈ gs, NOk g := by
+    intro g hg
+    obtain ⟨g0, hg0, rfl⟩ := List.mem_map.1 hg
+    exact normGate_nok g0 (ok g0 hg0)
+  have hevg : ∀ x : Fin (n + 1) → Bool, (wiresFrom gs (List.ofFn x)).getD C.output false = f x := by
+    intro x
+    rw [hgs, wiresFrom_norm, ← hev x]; rfl
+  have hinv : ∀ (b : Bool) (y : Fin n → Bool),
+      Inv n (List.ofFn y) (wiresFrom gs (List.ofFn (Fin.snoc y b : Fin (n + 1) → Bool)))
+        (elim n gs (initStats n b, [])) := by
+    intro b y
+    rw [ofFn_snoc]
+    exact inv_elim n _ (by simp) gs _ _ (fun g hg => (hnok g hg).1) (inv_init n b y)
+  have hval : ∀ (b : Bool) (y : Fin n → Bool),
+      ((elim n gs (initStats n b, [])).1.getD C.output (Stat.const false)).val
+        (wiresFrom (elim n gs (initStats n b, [])).2 (List.ofFn y)) = f (Fin.snoc y b) := by
+    intro b y
+    rw [((hinv b y).2 C.output).2, hevg]
+  have hout : ∀ b c,
+      (elim n gs (initStats n b, [])).1.getD C.output (Stat.const false) ≠ Stat.const c := by
+    intro b c hst
+    obtain ⟨y, y', hne⟩ := hnc b
+    apply hne
+    rw [← hval b y, ← hval b y', hst]; rfl
+  have hsupp : Fin.last n ∈ (suppsFrom gs (inputSupps (n + 1))).getD C.output ∅ := by
+    by_contra hns
+    obtain ⟨x, hx⟩ := hdep
+    apply hx
+    have hag := (agree_wiresFrom (Function.update x (Fin.last n) (!x (Fin.last n))) x gs _ _ _
+      (agree_inputs _ _)).2.2 C.output (by
+        intro k hk
+        have : k ≠ Fin.last n := fun e => hns (e ▸ hk)
+        simp [Function.update_of_ne this])
+    rw [← hevg, ← hevg]
+    exact hag
+  obtain ⟨b, hb⟩ := two_saved n gs hnok C.output hsupp hout
+  cases hst : (elim n gs (initStats n b, [])).1.getD C.output (Stat.const false) with
+  | const c => exact absurd hst (hout b c)
+  | wire j =>
+    refine ⟨b, (elim n gs (initStats n b, [])).2.length, by omega,
+      ⟨(elim n gs (initStats n b, [])).2, j⟩, elim_ok n gs _ (by simp), le_refl _, ?_⟩
+    intro y
+    have := hval b y
+    rw [hst] at this
+    exact this
+
+end PEqualNP.Outside.V_meta_107972__k10_aux.Cofactor
+
+-- Adapted from PEqualNP/Outside/L_meta_10658.lean (Apache-2.0).
+namespace PEqualNP.Outside.V_meta_107972__k10_aux.Relabel
+
+open PEqualNP.CircuitLowerBounds PEqualNP.MetaComplexity
+
+theorem getD_snoc_eq {α : Type} (L : List α) (S d : α) : (L ++ [S]).getD L.length d = S := by
+  simp
+
+def wmap (n m : ℕ) (π : Fin n → Fin m) (w : ℕ) : ℕ :=
+  if h : w < n then (π ⟨w, h⟩ : ℕ) else w - n + m
+
+def relGate (n m : ℕ) (π : Fin n → Fin m) (g : Gate) : Gate :=
+  ⟨g.op, g.inputs.map (wmap n m π)⟩
+
+def relabel (n m : ℕ) (π : Fin n → Fin m) (C : Circuit) : Circuit :=
+  ⟨C.gates.map (relGate n m π), wmap n m π C.output⟩
+
+def step (w : List Bool) (g : Gate) : List Bool :=
+  w ++ [g.op.eval (g.inputs.map fun i => w.getD i false)]
+
+def Rel (n m : ℕ) (π : Fin n → Fin m) (W W' : List Bool) : Prop :=
+  n ≤ W.length ∧ W'.length + n = W.length + m ∧
+    ∀ w : ℕ, W'.getD (wmap n m π w) false = W.getD w false
+
+theorem rel_step (n m : ℕ) (π : Fin n → Fin m) (W W' : List Bool) (g : Gate)
+    (h : Rel n m π W W') : Rel n m π (step W g) (step W' (relGate n m π g)) := by
+  obtain ⟨h1, h2, h3⟩ := h
+  have hv : (relGate n m π g).op.eval
+      ((relGate n m π g).inputs.map fun i => W'.getD i false)
+      = g.op.eval (g.inputs.map fun i => W.getD i false) := by
+    simp only [relGate, List.map_map]
+    congr 1
+    apply List.map_congr_left
+    intro a _
+    exact h3 a
+  refine ⟨by simp [step]; omega, by simp [step]; omega, ?_⟩
+  intro w
+  simp only [step, hv]
+  rcases Nat.lt_trichotomy w W.length with hw | hw | hw
+  · have hlt : wmap n m π w < W'.length := by
+      unfold wmap
+      split
+      · have := (π ⟨w, by assumption⟩).2; omega
+      · omega
+    rw [List.getD_append _ _ _ _ hlt, List.getD_append _ _ _ _ hw]
+    exact h3 w
+  · have he : wmap n m π w = W'.length := by
+      unfold wmap
+      split
+      · omega
+      · omega
+    rw [he, hw, getD_snoc_eq, getD_snoc_eq]
+  · have hge : W'.length + 1 ≤ wmap n m π w := by
+      unfold wmap
+      split
+      · omega
+      · omega
+    rw [List.getD_eq_default _ _ (by simp; omega), List.getD_eq_default _ _ (by simp; omega)]
+
+theorem rel_fold (n m : ℕ) (π : Fin n → Fin m) (gs : List Gate) :
+    ∀ W W' : List Bool, Rel n m π W W' →
+      Rel n m π (gs.foldl step W) ((gs.map (relGate n m π)).foldl step W') := by
+  induction gs with
+  | nil => intro W W' h; exact h
+  | cons g gs ih =>
+    intro W W' h
+    exact ih _ _ (rel_step n m π W W' g h)
+
+theorem rel_init (n m : ℕ) (π : Fin n → Fin m) (x : Fin m → Bool) :
+    Rel n m π (List.ofFn (x ∘ π)) (List.ofFn x) := by
+  refine ⟨by simp, by simp; omega, ?_⟩
+  intro w
+  unfold wmap
+  split
+  · rename_i hw
+    rw [List.getD_eq_getElem _ _ (by simp), List.getD_eq_getElem _ _ (by simpa using hw)]
+    simp
+  · rename_i hw
+    rw [List.getD_eq_default _ _ (by simp), List.getD_eq_default _ _ (by simp; omega)]
+
+theorem relabel_size {n m : ℕ} (π : Fin n → Fin m) (h : (Fin n → Bool) → Bool) (s : ℕ)
+    (hc : HasCircuitSize n h s) : HasCircuitSize m (fun x => h (x ∘ π)) s := by
+  obtain ⟨C, ok, hsz, hev⟩ := hc
+  refine ⟨relabel n m π C, ?_, ?_, ?_⟩
+  · intro g hg
+    obtain ⟨g0, hg0, rfl⟩ := List.mem_map.1 hg
+    exact ⟨(ok g0 hg0).1, by simpa [relGate] using (ok g0 hg0).2⟩
+  · simpa [relabel, Circuit.size] using hsz
+  · intro x
+    show _ = h (x ∘ π)
+    rw [← hev (x ∘ π)]
+    have := (rel_fold n m π C.gates _ _ (rel_init n m π x)).2.2 C.output
+    exact this
+
+end PEqualNP.Outside.V_meta_107972__k10_aux.Relabel
+
+namespace PEqualNP.Outside.V_meta_107972__k10_aux.Frontier
+open PEqualNP.CircuitLowerBounds PEqualNP.MetaComplexity
+
+def mask32 : Nat := 2 ^ 32 - 1
+
+def negD (d w : Nat) : Nat := (w ^^^ mask32) &&& d
+def andD (d a b : Nat) : Nat := (a &&& b) &&& d
+def orD (d a b : Nat) : Nat := (a ||| b) &&& d
+def binD (d : Nat) (isOr : Bool) (a b : Nat) : Nat := if isOr then orD d a b else andD d a b
+
+def kept {α : Type} (b : Bool) (x : α) (xs : List α) : List α :=
+  if b then x :: xs else xs
+
+def RunD (d y : Nat) (t : ℕ) (ws : List Nat) : Prop :=
+  ∀ P : ℕ → List Nat → Prop, P 0 [y] →
+    (∀ {s xs zs}, List.Perm xs zs → P s xs → P s zs) →
+    (∀ {s a r} (save : Bool),
+      negD d a ≠ 0 → negD d a ≠ d → negD d a ∉ (a :: r) →
+      P s (negD d a :: kept save a r) → P (s + 1) (a :: r)) →
+    (∀ {s a b r} (c ka kb : Bool),
+      (if c then andD d a b else orD d a b) ≠ 0 →
+      (if c then andD d a b else orD d a b) ≠ d →
+      (if c then andD d a b else orD d a b) ∉ (a :: b :: r) →
+      P s ((if c then andD d a b else orD d a b) :: kept ka a (kept kb b r)) →
+      P (s + 1) (a :: b :: r)) → P t ws
+
+section
+variable {d y : Nat}
+
+theorem Run.done : RunD d y 0 [y] := fun _ dn _ _ _ => dn
+theorem Run.perm {s xs zs} (p : List.Perm xs zs) (h : RunD d y s xs) :
+    RunD d y s zs := fun P dn q u b => q p (h P dn q u b)
+theorem Run.one {s a r} (save : Bool)
+    (h0 : negD d a ≠ 0) (hd : negD d a ≠ d) (hm : negD d a ∉ (a :: r))
+    (h : RunD d y s (negD d a :: kept save a r)) :
+    RunD d y (s + 1) (a :: r) := fun P dn q u b => u save h0 hd hm (h P dn q u b)
+theorem Run.two {s a b r} (c ka kb : Bool)
+    (h0 : (if c then andD d a b else orD d a b) ≠ 0)
+    (hd : (if c then andD d a b else orD d a b) ≠ d)
+    (hm : (if c then andD d a b else orD d a b) ∉ (a :: b :: r))
+    (h : RunD d y s ((if c then andD d a b else orD d a b) :: kept ka a (kept kb b r))) :
+    RunD d y (s + 1) (a :: b :: r) := fun P dn q u v => v c ka kb h0 hd hm (h P dn q u v)
+
+theorem Run.fold {P : ∀ t ws, RunD d y t ws → Prop}
+    (done : P 0 [y] Run.done)
+    (perm : ∀ {s xs zs} (hp : List.Perm xs zs) (h : RunD d y s xs),
+      P s xs h → P s zs (Run.perm hp h))
+    (one : ∀ {s a r} (save : Bool)
+      (h0 : negD d a ≠ 0) (hd : negD d a ≠ d) (hm : negD d a ∉ (a :: r))
+      (h : RunD d y s (negD d a :: kept save a r)),
+      P _ _ h → P _ _ (Run.one save h0 hd hm h))
+    (two : ∀ {s a b r} (c ka kb : Bool)
+      (h0 : (if c then andD d a b else orD d a b) ≠ 0)
+      (hd : (if c then andD d a b else orD d a b) ≠ d)
+      (hm : (if c then andD d a b else orD d a b) ∉ (a :: b :: r))
+      (h : RunD d y s ((if c then andD d a b else orD d a b) :: kept ka a (kept kb b r))),
+      P _ _ h → P _ _ (Run.two c ka kb h0 hd hm h))
+    {t ws} (h : RunD d y t ws) : P t ws h := by
+  have hex := h (fun s xs => ∃ h' : RunD d y s xs, P s xs h')
+    ⟨Run.done, done⟩
+    (fun hp ⟨h', ih⟩ => ⟨Run.perm hp h', perm hp h' ih⟩)
+    (fun k h0 hd hm ⟨h', ih⟩ => ⟨Run.one k h0 hd hm h', one k h0 hd hm h' ih⟩)
+    (fun c a b h0 hd hm ⟨h', ih⟩ => ⟨Run.two c a b h0 hd hm h', two c a b h0 hd hm h' ih⟩)
+  exact hex.elim fun _ hp => hp
+end
+
+theorem kept_map {α β : Type} (e : α → β) (b : Bool) (x : α) (xs : List α) :
+    (kept b x xs).map e = kept b (e x) (xs.map e) := by cases b <;> simp [kept]
+
+theorem mem_kept {α : Type} (b : Bool) (x a : α) (xs : List α) :
+    a ∈ kept b x xs ↔ (b = true ∧ a = x) ∨ a ∈ xs := by cases b <;> simp [kept]
+
+theorem nodup_kept {α : Type} (b : Bool) (x : α) (xs : List α) (h : xs.Nodup) (hx : x ∉ xs) :
+    (kept b x xs).Nodup := by
+  cases b
+  · simpa [kept] using h
+  · simpa [kept] using And.intro hx h
+
+theorem keep_perm {α : Type} {xs ys : List α} (p : xs.Perm ys) (b : Bool) (a : α) :
+    (kept b a xs).Perm (kept b a ys) := by cases b <;> simpa [kept] using p
+
+theorem run_len {d y s xs} (h : RunD d y s xs) :
+    xs.length ≤ s + 1 := by
+  induction h using Run.fold with
+  | done => simp
+  | perm hp _ ih => rwa [← hp.length_eq]
+  | one save _ _ _ _ ih => cases save <;> simp_all [kept] <;> omega
+  | two conj ka kb _ _ _ _ ih => cases ka <;> cases kb <;> simp_all [kept] <;> omega
+
+theorem zero_done {d y t ws} (h : RunD d y t ws) :
+    t = 0 → ws = [y] := by
+  induction h using Run.fold with
+  | done => simp
+  | perm p _ ih => intro ht; rw [ih ht] at p; exact List.perm_singleton.1 p.symm
+  | one => simp
+  | two => simp
+
+def IsConst (d w : Nat) : Prop := (w &&& d) = 0 ∨ (w &&& d) = d
+def isConstB (d w : Nat) : Bool := (w &&& d == 0) || (w &&& d == d)
+
+theorem isConstB_iff (d w : Nat) : isConstB d w = true ↔ IsConst d w := by
+  simp [isConstB, IsConst]
+
+def Avail (d : Nat) (bank : List Nat) (w : Nat) : Prop :=
+  IsConst d w ∨ ∃ v ∈ bank, (v &&& d) = (w &&& d)
+
+def availB (d : Nat) (bank : List Nat) (w : Nat) : Bool :=
+  let m := w &&& d
+  m == 0 || m == d || bank.any (fun v => (v &&& d) == m)
+
+theorem availB_iff (d : Nat) (bank : List Nat) (w : Nat) :
+    availB d bank w = true ↔ Avail d bank w := by
+  simp [availB, Avail, IsConst, or_assoc]
+
+def NatReach (d : Nat) (roots : List Nat) : Nat → List Nat → Prop
+  | 0, bank => bank = roots
+  | p + 1, bank =>
+    (∃ b a, bank = negD d a :: b ∧ NatReach d roots p b ∧ Avail d b a) ∨
+    (∃ b a c op, bank = binD d op a c :: b ∧ NatReach d roots p b ∧ Avail d b a ∧ Avail d b c)
+
+def Lower (d : Nat) (roots : List Nat) (T : Nat) (L : Nat) : Prop :=
+  ∀ p bank, NatReach d roots p bank → Avail d bank T → L ≤ p
+
+theorem mask32_bit (i : Nat) : mask32.testBit i = decide (i < 32) := by
+  rw [mask32, Nat.testBit_two_pow_sub_one]
+
+theorem negD_and_sub {d d1 : Nat} (hd : d &&& mask32 = d) (hsub : d &&& d1 = d) (a : Nat) :
+    negD d1 a &&& d = negD d a := by
+  apply Nat.eq_of_testBit_eq; intro i
+  have h1 := congrArg (fun v => v.testBit i) hd
+  have h2 := congrArg (fun v => v.testBit i) hsub
+  simp only [negD, Nat.testBit_and, Nat.testBit_xor] at *
+  cases hi : d.testBit i <;> simp_all
+
+theorem andD_and_sub {d d1 : Nat} (hsub : d &&& d1 = d) (a b : Nat) :
+    andD d1 a b &&& d = andD d a b := by
+  apply Nat.eq_of_testBit_eq; intro i
+  have h2 := congrArg (fun v => v.testBit i) hsub
+  simp only [andD, Nat.testBit_and] at *
+  cases hi : d.testBit i <;> simp_all
+
+theorem orD_and_sub {d d1 : Nat} (hsub : d &&& d1 = d) (a b : Nat) :
+    orD d1 a b &&& d = orD d a b := by
+  apply Nat.eq_of_testBit_eq; intro i
+  have h2 := congrArg (fun v => v.testBit i) hsub
+  simp only [orD, Nat.testBit_and, Nat.testBit_or] at *
+  cases hi : d.testBit i <;> simp_all
+
+theorem negD_const {d : Nat} (hd : d &&& mask32 = d) {a : Nat} (hc : IsConst d a) :
+    IsConst d (negD d a) := by
+  rcases hc with h0 | h1
+  · right; apply Nat.eq_of_testBit_eq; intro i
+    have h0i := congrArg (fun v => v.testBit i) h0
+    have hdi := congrArg (fun v => v.testBit i) hd
+    simp only [negD, Nat.testBit_and, Nat.testBit_xor, Nat.zero_testBit] at *
+    cases h1' : d.testBit i <;> cases h2' : a.testBit i <;> simp_all
+  · left; apply Nat.eq_of_testBit_eq; intro i
+    have h1i := congrArg (fun v => v.testBit i) h1
+    have hdi := congrArg (fun v => v.testBit i) hd
+    simp only [negD, Nat.testBit_and, Nat.testBit_xor, Nat.zero_testBit] at *
+    cases h1' : d.testBit i <;> cases h2' : a.testBit i <;> simp_all
+
+theorem binD_const_left {d : Nat} {a b : Nat} (op : Bool) (hc : IsConst d a) :
+    (binD d op a b &&& d = 0) ∨ (binD d op a b &&& d = d) ∨ (binD d op a b &&& d = b &&& d) := by
+  rcases hc with h0 | h1
+  · cases op
+    · left; apply Nat.eq_of_testBit_eq; intro i
+      have h0i := congrArg (fun v => v.testBit i) h0
+      simp only [binD, andD, Nat.testBit_and, Nat.zero_testBit, ite_false] at *
+      cases h1' : d.testBit i <;> cases h2' : a.testBit i <;> simp_all
+    · right; right; apply Nat.eq_of_testBit_eq; intro i
+      have h0i := congrArg (fun v => v.testBit i) h0
+      simp only [binD, orD, Nat.testBit_and, Nat.testBit_or, Nat.zero_testBit, ite_true] at *
+      cases h1' : d.testBit i <;> cases h2' : a.testBit i <;> simp_all
+  · cases op
+    · right; right; apply Nat.eq_of_testBit_eq; intro i
+      have h1i := congrArg (fun v => v.testBit i) h1
+      simp only [binD, andD, Nat.testBit_and, ite_false] at *
+      cases h1' : d.testBit i <;> cases h2' : a.testBit i <;> simp_all
+    · right; left; apply Nat.eq_of_testBit_eq; intro i
+      have h1i := congrArg (fun v => v.testBit i) h1
+      simp only [binD, orD, Nat.testBit_and, Nat.testBit_or, ite_true] at *
+      cases h1' : d.testBit i <;> cases h2' : a.testBit i <;> simp_all
+
+theorem binD_comm (d : Nat) (op : Bool) (a b : Nat) : binD d op a b = binD d op b a := by
+  cases op <;> simp [binD, andD, orD, Nat.and_comm, Nat.or_comm]
+
+theorem avail_cons {d : Nat} {bank : List Nat} (z w : Nat) (h : Avail d bank w) :
+    Avail d (z :: bank) w := by
+  rcases h with hc | ⟨v, hv, he⟩
+  · exact Or.inl hc
+  · exact Or.inr ⟨v, List.mem_cons_of_mem _ hv, he⟩
+
+theorem avail_of_eq {d : Nat} {bank : List Nat} {v w : Nat}
+    (he : v &&& d = w &&& d) (h : Avail d bank v) : Avail d bank w := by
+  rcases h with (h0 | h1) | ⟨u, hu, hue⟩
+  · exact Or.inl (Or.inl (he.symm.trans h0))
+  · exact Or.inl (Or.inr (he.symm.trans h1))
+  · exact Or.inr ⟨u, hu, hue.trans he⟩
+
+-- Backward extraction: NatReach d roots p bank + Avail d bank T -> RunD d (T &&& d) s ws!
+theorem mask_idemp (d w : Nat) : (w &&& d) &&& d = w &&& d := by
+  simp [Nat.and_assoc, Nat.and_self]
+
+theorem negD_mask (d a : Nat) : negD d (a &&& d) = negD d a := by
+  apply Nat.eq_of_testBit_eq; intro i
+  simp only [negD, Nat.testBit_and, Nat.testBit_xor]
+  cases d.testBit i <;> simp
+
+theorem andD_mask (d a b : Nat) : andD d (a &&& d) (b &&& d) = andD d a b := by
+  apply Nat.eq_of_testBit_eq; intro i
+  simp only [andD, Nat.testBit_and]
+  cases d.testBit i <;> simp
+
+theorem orD_mask (d a b : Nat) : orD d (a &&& d) (b &&& d) = orD d a b := by
+  apply Nat.eq_of_testBit_eq; intro i
+  simp only [orD, Nat.testBit_and, Nat.testBit_or]
+  cases d.testBit i <;> simp
+
+theorem pull_one {d Y k ws} (hd : d &&& mask32 = d) (hnd : ws.Nodup)
+    (hprop : ∀ w ∈ ws, w ≠ 0 ∧ w ≠ d) (h : RunD d Y k ws)
+    {b : List Nat} {a : Nat} (ha : Avail d b a) (hsub : ∀ w ∈ ws, w ∈ negD d a :: b.map (· &&& d)) :
+    ∃ k' ws', k' ≤ k + 1 ∧ ws'.Nodup ∧ (∀ w ∈ ws', w ≠ 0 ∧ w ≠ d) ∧
+      (∀ w ∈ ws', w ∈ b.map (· &&& d)) ∧ RunD d Y k' ws' := by
+  set z := negD d a
+  by_cases hzm : z ∈ ws
+  · by_cases hzb : z ∈ b.map (· &&& d)
+    · exact ⟨k, ws, by omega, hnd, hprop, fun w hw => by
+        rcases List.mem_cons.1 (hsub w hw) with rfl | hm
+        · exact hzb
+        · exact hm, h⟩
+    · have hzp := hprop z hzm
+      have ha_nc : ¬ IsConst d a := by
+        intro hc
+        rcases negD_const hd hc with h0 | h1
+        · exact hzp.1 (by simpa [z, negD, Nat.and_assoc, Nat.and_self] using h0)
+        · exact hzp.2 (by simpa [z, negD, Nat.and_assoc, Nat.and_self] using h1)
+      obtain ⟨v, hv, hve⟩ := ha.resolve_left ha_nc
+      set a' := a &&& d
+      have ha'_mem : a' ∈ b.map (· &&& d) := List.mem_map.2 ⟨v, hv, hve⟩
+      have ha'_prop : a' ≠ 0 ∧ a' ≠ d := ⟨fun e => ha_nc (Or.inl e), fun e => ha_nc (Or.inr e)⟩
+      set rest := ws.erase z
+      have hrest_nd : rest.Nodup := hnd.erase z
+      have hrest_sub : ∀ w ∈ rest, w ∈ b.map (· &&& d) := by
+        intro w hw
+        have ⟨hne, hm⟩ := hnd.mem_erase_iff.1 hw
+        rcases List.mem_cons.1 (hsub w hm) with rfl | hmb
+        · exact absurd rfl hne
+        · exact hmb
+      have hrest_prop : ∀ w ∈ rest, w ≠ 0 ∧ w ≠ d := fun w hw => hprop w (List.mem_of_mem_erase hw)
+      have hp1 : ws.Perm (z :: rest) := List.perm_cons_erase hzm
+      have ez : negD d a' = z := negD_mask d a
+      have h1 : RunD d Y k (negD d a' :: rest) := by
+        rw [ez]; exact Run.perm hp1 h
+      have hne0 : negD d a' ≠ 0 := ez.symm ▸ hzp.1
+      have hned : negD d a' ≠ d := ez.symm ▸ hzp.2
+      by_cases ham : a' ∈ rest
+      · have hp2 : rest.Perm (a' :: rest.erase a') := List.perm_cons_erase ham
+        have h2 : RunD d Y k (negD d a' :: kept true a' (rest.erase a')) :=
+          Run.perm (hp2.cons _) h1
+        have hnm : negD d a' ∉ (a' :: rest.erase a') := by
+          rw [ez, List.mem_cons]; rintro (e | hm)
+          · exact hzb (e ▸ ha'_mem)
+          · exact hnd.not_mem_erase (List.mem_of_mem_erase hm)
+        refine ⟨k + 1, rest, le_rfl, hrest_nd, hrest_prop, hrest_sub, ?_⟩
+        exact Run.perm hp2.symm (Run.one true hne0 hned hnm h2)
+      · have h2 : RunD d Y k (negD d a' :: kept false a' rest) := h1
+        have hnm : negD d a' ∉ (a' :: rest) := by
+          rw [ez, List.mem_cons]; rintro (e | hm)
+          · exact hzb (e ▸ ha'_mem)
+          · exact hnd.not_mem_erase hm
+        refine ⟨k + 1, a' :: rest, le_rfl, List.nodup_cons.2 ⟨ham, hrest_nd⟩, ?_, ?_, Run.one false hne0 hned hnm h2⟩
+        · intro w hw; rcases List.mem_cons.1 hw with rfl | hw
+          · exact ha'_prop
+          · exact hrest_prop w hw
+        · intro w hw; rcases List.mem_cons.1 hw with rfl | hw
+          · exact ha'_mem
+          · exact hrest_sub w hw
+  · exact ⟨k, ws, by omega, hnd, hprop, fun w hw => by
+      rcases List.mem_cons.1 (hsub w hw) with rfl | hm
+      · exact absurd hw hzm
+      · exact hm, h⟩
+
+theorem pull_two {d Y k ws} (hnd : ws.Nodup)
+    (hprop : ∀ w ∈ ws, w ≠ 0 ∧ w ≠ d) (h : RunD d Y k ws)
+    {b : List Nat} {a c : Nat} (op : Bool) (ha : Avail d b a) (hc : Avail d b c)
+    (hsub : ∀ w ∈ ws, w ∈ binD d op a c :: b.map (· &&& d)) :
+    ∃ k' ws', k' ≤ k + 1 ∧ ws'.Nodup ∧ (∀ w ∈ ws', w ≠ 0 ∧ w ≠ d) ∧
+      (∀ w ∈ ws', w ∈ b.map (· &&& d)) ∧ RunD d Y k' ws' := by
+  set z := binD d op a c
+  have hz_mask : z &&& d = z := by cases op <;> simp [z, binD, andD, orD, Nat.and_assoc, Nat.and_self]
+  by_cases hzm : z ∈ ws
+  · by_cases hzb : z ∈ b.map (· &&& d)
+    · exact ⟨k, ws, by omega, hnd, hprop, fun w hw => by
+        rcases List.mem_cons.1 (hsub w hw) with rfl | hm
+        · exact hzb
+        · exact hm, h⟩
+    · have hzp := hprop z hzm
+      have ha_nc : ¬ IsConst d a := by
+        intro hca
+        rcases binD_const_left op hca with h0 | h1 | he
+        · exact hzp.1 (hz_mask.symm.trans h0)
+        · exact hzp.2 (hz_mask.symm.trans h1)
+        · rcases hc with hcc | ⟨v, hv, hve⟩
+          · rcases hcc with h0 | h1
+            · exact hzp.1 (hz_mask.symm.trans (he.trans h0))
+            · exact hzp.2 (hz_mask.symm.trans (he.trans h1))
+          · exact hzb (List.mem_map.2 ⟨v, hv, hve.trans (he.symm.trans hz_mask)⟩)
+      have hc_nc : ¬ IsConst d c := by
+        intro hcc
+        have hz' : z = binD d op c a := binD_comm d op a c
+        rcases binD_const_left op hcc with h0 | h1 | he
+        · exact hzp.1 (hz_mask.symm.trans (by rw [hz']; exact h0))
+        · exact hzp.2 (hz_mask.symm.trans (by rw [hz']; exact h1))
+        · rcases ha with hca | ⟨v, hv, hve⟩
+          · exact absurd hca ha_nc
+          · have he' : z &&& d = a &&& d := hz'.symm ▸ he
+            exact hzb (List.mem_map.2 ⟨v, hv, hve.trans (he'.symm.trans hz_mask)⟩)
+      obtain ⟨va, hva, hvae⟩ := ha.resolve_left ha_nc
+      obtain ⟨vc, hvc, hvce⟩ := hc.resolve_left hc_nc
+      set a' := a &&& d
+      set c' := c &&& d
+      have ha'_mem : a' ∈ b.map (· &&& d) := List.mem_map.2 ⟨va, hva, hvae⟩
+      have hc'_mem : c' ∈ b.map (· &&& d) := List.mem_map.2 ⟨vc, hvc, hvce⟩
+      have ha'_prop : a' ≠ 0 ∧ a' ≠ d := ⟨fun e => ha_nc (Or.inl e), fun e => ha_nc (Or.inr e)⟩
+      have hc'_prop : c' ≠ 0 ∧ c' ≠ d := ⟨fun e => hc_nc (Or.inl e), fun e => hc_nc (Or.inr e)⟩
+      have hne_ac : a' ≠ c' := by
+        intro heq
+        dsimp only [a', c'] at heq
+        have hz_eq : z = a' := by
+          cases op
+          · simp only [z, binD, Bool.false_eq_true, ite_false]; rw [← andD_mask, ← heq]; simp [andD, a', Nat.and_assoc, Nat.and_self]
+          · simp only [z, binD, ite_true]; rw [← orD_mask, ← heq]; simp [orD, a', Nat.and_assoc, Nat.and_self]
+        exact hzb (hz_eq ▸ ha'_mem)
+      set rest := ws.erase z
+      have hrest_nd : rest.Nodup := hnd.erase z
+      have hrest_sub : ∀ w ∈ rest, w ∈ b.map (· &&& d) := by
+        intro w hw
+        have ⟨hne, hm⟩ := hnd.mem_erase_iff.1 hw
+        rcases List.mem_cons.1 (hsub w hm) with rfl | hmb
+        · exact absurd rfl hne
+        · exact hmb
+      have hrest_prop : ∀ w ∈ rest, w ≠ 0 ∧ w ≠ d := fun w hw => hprop w (List.mem_of_mem_erase hw)
+      have hp1 : ws.Perm (z :: rest) := List.perm_cons_erase hzm
+      have ez : (if !op then andD d a' c' else orD d a' c') = z := by
+        cases op
+        · simp [z, binD, a', c', andD_mask]
+        · simp [z, binD, a', c', orD_mask]
+      have h1 : RunD d Y k ((if !op then andD d a' c' else orD d a' c') :: rest) := by
+        rw [ez]; exact Run.perm hp1 h
+      set ka := decide (a' ∈ rest)
+      set kb := decide (c' ∈ rest)
+      set tail := (rest.erase a').erase c'
+      have htail_nd : tail.Nodup := (hrest_nd.erase a').erase c'
+      have hna_tail : a' ∉ tail := by
+        intro hm; exact hrest_nd.not_mem_erase (List.mem_of_mem_erase hm)
+      have hnc_tail : c' ∉ tail := (hrest_nd.erase a').not_mem_erase
+      have hna_mid : a' ∉ kept kb c' tail := by
+        rw [mem_kept]; rintro (⟨_, h⟩ | h)
+        · exact hne_ac h
+        · exact hna_tail h
+      have hrest_perm : rest.Perm (kept ka a' (kept kb c' tail)) := by
+        refine (List.perm_ext_iff_of_nodup hrest_nd (nodup_kept ka a' _ (nodup_kept kb c' _ htail_nd hnc_tail) hna_mid)).2 ?_
+        intro x
+        rw [mem_kept, mem_kept, (hrest_nd.erase a').mem_erase_iff, hrest_nd.mem_erase_iff]
+        by_cases hxa : x = a' <;> by_cases hxc : x = c' <;> by_cases hxr : x ∈ rest <;>
+          simp_all [ka, kb]
+      have h2 := Run.perm (hrest_perm.cons _) h1
+      have hne0 : (if !op then andD d a' c' else orD d a' c') ≠ 0 := ez.symm ▸ hzp.1
+      have hned : (if !op then andD d a' c' else orD d a' c') ≠ d := ez.symm ▸ hzp.2
+      have hnm : (if !op then andD d a' c' else orD d a' c') ∉ (a' :: c' :: tail) := by
+        rw [ez, List.mem_cons, List.mem_cons]; rintro (e | e | hm)
+        · exact hzb (e ▸ ha'_mem)
+        · exact hzb (e ▸ hc'_mem)
+        · exact hnd.not_mem_erase (List.mem_of_mem_erase (List.mem_of_mem_erase hm))
+      have h3 : RunD d Y (k + 1) (a' :: c' :: tail) := Run.two (!op) ka kb hne0 hned hnm h2
+      have hnd3 : (a' :: c' :: tail).Nodup :=
+        List.nodup_cons.2 ⟨by simp [hne_ac, hna_tail], List.nodup_cons.2 ⟨hnc_tail, htail_nd⟩⟩
+      refine ⟨k + 1, a' :: c' :: tail, le_rfl, hnd3, ?_, ?_, h3⟩
+      · intro w hw; rcases List.mem_cons.1 hw with rfl | hw
+        · exact ha'_prop
+        · rcases List.mem_cons.1 hw with rfl | hw
+          · exact hc'_prop
+          · exact hrest_prop w (List.mem_of_mem_erase (List.mem_of_mem_erase hw))
+      · intro w hw; rcases List.mem_cons.1 hw with rfl | hw
+        · exact ha'_mem
+        · rcases List.mem_cons.1 hw with rfl | hw
+          · exact hc'_mem
+          · exact hrest_sub w (List.mem_of_mem_erase (List.mem_of_mem_erase hw))
+  · exact ⟨k, ws, by omega, hnd, hprop, fun w hw => by
+      rcases List.mem_cons.1 (hsub w hw) with rfl | hm
+      · exact absurd hw hzm
+      · exact hm, h⟩
+
+theorem reach_to_run_aux {d : Nat} {roots : List Nat} {p bank} (hd : d &&& mask32 = d)
+    (hr : NatReach d roots p bank) :
+    ∀ {Y k ws}, ws.Nodup → (∀ w ∈ ws, w ≠ 0 ∧ w ≠ d) →
+      (∀ w ∈ ws, w ∈ bank.map (· &&& d)) → RunD d Y k ws →
+      ∃ k' ws', k' ≤ p + k ∧ ws'.Nodup ∧ (∀ w ∈ ws', w ≠ 0 ∧ w ≠ d) ∧
+        (∀ w ∈ ws', w ∈ roots.map (· &&& d)) ∧ RunD d Y k' ws' := by
+  induction p generalizing bank with
+  | zero =>
+    intro Y k ws hnd hprop hsub hrun
+    subst hr
+    exact ⟨k, ws, by omega, hnd, hprop, hsub, hrun⟩
+  | succ p ih =>
+    intro Y k ws hnd hprop hsub hrun
+    rcases hr with ⟨b, a, rfl, hrb, ha⟩ | ⟨b, a, c, op, rfl, hrb, ha, hc⟩
+    · have hsub' : ∀ w ∈ ws, w ∈ negD d a :: b.map (· &&& d) := by
+        intro w hw; have := hsub w hw; simp only [List.map_cons, negD, Nat.and_assoc, Nat.and_self] at this; exact this
+      obtain ⟨k1, ws1, hk1, hnd1, hprop1, hsub1, hrun1⟩ := pull_one hd hnd hprop hrun ha hsub'
+      obtain ⟨k2, ws2, hk2, hnd2, hprop2, hsub2, hrun2⟩ := ih hrb hnd1 hprop1 hsub1 hrun1
+      exact ⟨k2, ws2, by omega, hnd2, hprop2, hsub2, hrun2⟩
+    · have hsub' : ∀ w ∈ ws, w ∈ binD d op a c :: b.map (· &&& d) := by
+        intro w hw; have := hsub w hw
+        have ez : binD d op a c &&& d = binD d op a c := by cases op <;> simp [binD, andD, orD, Nat.and_assoc, Nat.and_self]
+        simpa [List.map_cons, ez] using this
+      obtain ⟨k1, ws1, hk1, hnd1, hprop1, hsub1, hrun1⟩ := pull_two hnd hprop hrun op ha hc hsub'
+      obtain ⟨k2, ws2, hk2, hnd2, hprop2, hsub2, hrun2⟩ := ih hrb hnd1 hprop1 hsub1 hrun1
+      exact ⟨k2, ws2, by omega, hnd2, hprop2, hsub2, hrun2⟩
+
+theorem reach_to_run {d : Nat} {roots : List Nat} {T : Nat} {p bank} (hd : d &&& mask32 = d)
+    (hnc : ¬ IsConst d T) (hr : NatReach d roots p bank) (ha : Avail d bank T) :
+    ∃ s ws, s ≤ p ∧ ws.Nodup ∧ (∀ w ∈ ws, w ∈ roots.map (· &&& d)) ∧ RunD d (T &&& d) s ws := by
+  obtain ⟨v, hv, hve⟩ := ha.resolve_left hnc
+  have hprop : ∀ w ∈ [T &&& d], w ≠ 0 ∧ w ≠ d := by
+    intro w hw; rw [List.mem_singleton.1 hw]
+    exact ⟨fun e => hnc (Or.inl e), fun e => hnc (Or.inr e)⟩
+  have hsub : ∀ w ∈ [T &&& d], w ∈ bank.map (· &&& d) := by
+    intro w hw; rw [List.mem_singleton.1 hw]; exact List.mem_map.2 ⟨v, hv, hve⟩
+  obtain ⟨s, ws, hs, hnd, _, hsub', hrun⟩ := reach_to_run_aux hd hr (List.nodup_singleton _) hprop hsub Run.done
+  exact ⟨s, ws, by omega, hnd, hsub', hrun⟩
+
+-- Essential variable lemma + lower_slice + lower_base + lower_iso!
+theorem runD_bits {d y s ws} (hd : d &&& mask32 = d) (h : RunD d y s ws) (i j : Nat)
+    (hi : d.testBit i = true) (hj : d.testBit j = true)
+    (hw : ∀ w ∈ ws, w.testBit i = w.testBit j) : y.testBit i = y.testBit j := by
+  have hmi : mask32.testBit i = true := by
+    have := congrArg (fun v => v.testBit i) hd; simp [Nat.testBit_and, hi] at this; exact this
+  have hmj : mask32.testBit j = true := by
+    have := congrArg (fun v => v.testBit j) hd; simp [Nat.testBit_and, hj] at this; exact this
+  induction h using Run.fold with
+  | done => exact hw _ (by simp)
+  | perm hp _ ih => exact ih (fun w h => hw w (hp.mem_iff.1 h))
+  | one save _ _ _ _ ih =>
+    apply ih; have ha := hw _ List.mem_cons_self
+    intro w hm; cases save <;> simp only [kept, Bool.false_eq_true, ite_false, ite_true, List.mem_cons] at hm
+    · rcases hm with rfl | hr
+      · simp [negD, ha, hi, hj, hmi, hmj]
+      · exact hw _ (by simp [hr])
+    · rcases hm with rfl | rfl | hr
+      · simp [negD, ha, hi, hj, hmi, hmj]
+      · exact ha
+      · exact hw _ (by simp [hr])
+  | two conj ka kb _ _ _ _ ih =>
+    apply ih; have ha := hw _ List.mem_cons_self; have hb := hw _ (List.mem_cons_of_mem _ List.mem_cons_self)
+    intro w hm; cases conj <;> cases ka <;> cases kb <;>
+      simp only [kept, Bool.false_eq_true, ite_false, ite_true, List.mem_cons] at hm <;>
+      rcases hm with rfl | hr <;>
+      first | simp [andD, orD, ha, hb, hi, hj] | exact hw _ (by simp only [List.mem_cons]; tauto)
+
+theorem runD_bits_le {d y s ws} (h : RunD d y s ws) (hl : ws.length = s + 1) (i j : Nat)
+    (hi : d.testBit i = true) (hj : d.testBit j = true)
+    (hw : ∀ w ∈ ws, w.testBit i ≤ w.testBit j) : y.testBit i ≤ y.testBit j := by
+  induction h using Run.fold with
+  | done => exact hw _ (by simp)
+  | perm hp _ ih => exact ih (hp.length_eq.trans hl) (fun w h => hw w (hp.mem_iff.1 h))
+  | one save _ _ _ h _ => have hh := run_len h; cases save <;> simp [kept] at hh hl <;> omega
+  | two conj ka kb _ _ _ h ih =>
+    have hh := run_len h
+    cases ka <;> cases kb <;> simp [kept] at hh hl <;> try omega
+    apply ih (by simp [kept]; omega)
+    have ha := hw _ List.mem_cons_self; have hb := hw _ (List.mem_cons_of_mem _ List.mem_cons_self)
+    intro w hm; simp only [kept, Bool.false_eq_true, ite_false, List.mem_cons] at hm
+    rcases hm with rfl | hr
+    · cases conj <;> simp only [andD, orD, ite_true, Bool.false_eq_true, ite_false, Nat.testBit_and, Nat.testBit_or, hi, hj, Bool.and_true] <;> grind
+    · exact hw _ (by simp [hr])
+
+def coversP (pairs : List (Nat × Nat)) (s : Nat) (ws : List Nat) : Bool :=
+  if ws.length == s + 1 then
+    pairs.all (fun p => ws.any (fun w => !w.testBit p.1 && w.testBit p.2))
+  else
+    pairs.all (fun p => ws.any (fun w => w.testBit p.1 != w.testBit p.2))
+
+theorem coversP_ok {d T s : Nat} (hd : d &&& mask32 = d)
+    (pairs : List (Nat × Nat))
+    (hpairs : pairs.all (fun p => d.testBit p.1 && d.testBit p.2 && !(T &&& d).testBit p.1 && (T &&& d).testBit p.2) = true)
+    {ws : List Nat} (h : RunD d (T &&& d) s ws) : coversP pairs s ws = true := by
+  unfold coversP
+  by_cases hl : ws.length = s + 1
+  · simp only [hl, beq_self_eq_true, ite_true, List.all_eq_true, List.any_eq_true]
+    intro ⟨u, v⟩ hm
+    have hp := List.all_eq_true.1 hpairs (u, v) hm
+    simp only [Bool.and_eq_true, Bool.not_eq_true'] at hp
+    by_contra! hall
+    have hle := runD_bits_le h hl v u hp.1.1.2 hp.1.1.1 (fun w hw => by
+      have hbad := hall w hw
+      cases hu : w.testBit u <;> cases hv : w.testBit v <;> simp_all)
+    rw [hp.1.2, hp.2] at hle; contradiction
+  · simp only [hl, beq_iff_eq, ite_false, List.all_eq_true, List.any_eq_true, bne_iff_ne]
+    intro ⟨u, v⟩ hm
+    have hp := List.all_eq_true.1 hpairs (u, v) hm
+    simp only [Bool.and_eq_true, Bool.not_eq_true'] at hp
+    by_contra! hall
+    have heq := runD_bits hd h u v hp.1.1.1 hp.1.1.2 hall
+    rw [hp.1.2, hp.2] at heq; contradiction
+def nextD (dm : Nat) (slack : Nat) (ws : List Nat) (f : List Nat → Bool) : Bool :=
+  ws.any fun a =>
+    let ra := ws.erase a
+    (slack ≥ 1 &&
+      (let w := negD dm a
+       w != 0 && w != dm && !(ws.contains w) &&
+         (f (w :: ra) || (slack ≥ 2 && f (w :: a :: ra))))) ||
+    ra.any fun b =>
+      a ≤ b && (let r := ra.erase b
+        [false, true].any fun conj =>
+          let w := if conj then andD dm a b else orD dm a b
+          w != 0 && w != dm && !(ws.contains w) &&
+            (f (w :: r) || (slack ≥ 1 && (f (w :: a :: r) || f (w :: b :: r))) ||
+              (slack ≥ 2 && f (w :: a :: b :: r))))
+
+theorem nextD_one {dm y a rest} {save : Bool} {s ws} (p : (a :: rest).Perm ws)
+    (h0 : negD dm a ≠ 0) (hd : negD dm a ≠ dm) (hnm : negD dm a ∉ (a :: rest))
+    (h : RunD dm y s (negD dm a :: kept save a rest))
+    (f : List Nat → Bool) (hf : ∀ ys, RunD dm y s ys → f ys = true) :
+    nextD dm (s + 2 - ws.length) ws f = true := by
+  have ha := p.mem_iff.1 List.mem_cons_self
+  have pr : rest.Perm (ws.erase a) := (p.trans (List.perm_cons_erase ha)).cons_inv
+  have hh := run_len h; have hl := p.length_eq; simp only [List.length_cons] at hl hh
+  have hsl : 1 ≤ s + 2 - ws.length := by cases save <;> simp [kept] at hh <;> omega
+  have hnc : ws.contains (negD dm a) = false := by
+    cases h : ws.contains (negD dm a) with
+    | false => rfl
+    | true => exact absurd (p.mem_iff.2 (by simpa using h)) hnm
+  have h0b : (negD dm a != 0) = true := bne_iff_ne.2 h0
+  have hdb : (negD dm a != dm) = true := bne_iff_ne.2 hd
+  apply List.any_eq_true.2 ⟨a, ha, ?_⟩
+  rw [Bool.or_eq_true]; left; rw [Bool.and_eq_true]; refine ⟨decide_eq_true hsl, ?_⟩
+  simp only [h0b, hdb, hnc, Bool.not_false, Bool.true_and]
+  have ht := hf _ (Run.perm ((keep_perm pr save a).cons _) h)
+  cases save with
+  | false => simp [kept] at ht; simp [ht]
+  | true => simp [kept] at ht hh; simp [ht, show 2 ≤ s + 2 - ws.length by omega]
+
+theorem nextD_two_sorted {dm y a b rest} {conj ka kb : Bool} {s ws} (hab : a ≤ b)
+    (p : (a :: b :: rest).Perm ws)
+    (h0 : (if conj then andD dm a b else orD dm a b) ≠ 0)
+    (hd : (if conj then andD dm a b else orD dm a b) ≠ dm)
+    (hnm : (if conj then andD dm a b else orD dm a b) ∉ (a :: b :: rest))
+    (h : RunD dm y s ((if conj then andD dm a b else orD dm a b) :: kept ka a (kept kb b rest)))
+    (f : List Nat → Bool) (hf : ∀ ys, RunD dm y s ys → f ys = true) :
+    nextD dm (s + 2 - ws.length) ws f = true := by
+  have ha := p.mem_iff.1 List.mem_cons_self
+  have pp := (p.trans (List.perm_cons_erase ha)).cons_inv
+  have hb := pp.mem_iff.1 List.mem_cons_self
+  have pr := (pp.trans (List.perm_cons_erase hb)).cons_inv
+  have hh := run_len h; have hl := p.length_eq; simp only [List.length_cons] at hl hh
+  have hnc : ws.contains (if conj then andD dm a b else orD dm a b) = false := by
+    cases h : ws.contains (if conj then andD dm a b else orD dm a b) with
+    | false => rfl
+    | true => exact absurd (p.mem_iff.2 (by simpa using h)) hnm
+  have h0b : ((if conj then andD dm a b else orD dm a b) != 0) = true := bne_iff_ne.2 h0
+  have hdb : ((if conj then andD dm a b else orD dm a b) != dm) = true := bne_iff_ne.2 hd
+  apply List.any_eq_true.2 ⟨a, ha, ?_⟩
+  rw [Bool.or_eq_true]; right; apply List.any_eq_true.2 ⟨b, hb, ?_⟩
+  rw [Bool.and_eq_true]; refine ⟨decide_eq_true hab, ?_⟩
+  apply List.any_eq_true.2 ⟨conj, by cases conj <;> simp, ?_⟩
+  simp only [h0b, hdb, hnc, Bool.not_false, Bool.true_and]
+  have ht := hf _ (Run.perm ((keep_perm (keep_perm pr kb b) ka a).cons _) h)
+  cases ka <;> cases kb <;> simp [kept] at ht hh <;>
+    simp only [ht, Bool.true_or, Bool.or_true, Bool.and_true] <;>
+    first | (simp [show 2 ≤ s + 2 - ws.length by omega]) | (simp [show 1 ≤ s + 2 - ws.length by omega])
+
+theorem nextD_two {dm y a b rest} {conj ka kb : Bool} {s ws} (p : (a :: b :: rest).Perm ws)
+    (h0 : (if conj then andD dm a b else orD dm a b) ≠ 0)
+    (hd : (if conj then andD dm a b else orD dm a b) ≠ dm)
+    (hnm : (if conj then andD dm a b else orD dm a b) ∉ (a :: b :: rest))
+    (h : RunD dm y s ((if conj then andD dm a b else orD dm a b) :: kept ka a (kept kb b rest)))
+    (f : List Nat → Bool) (hf : ∀ ys, RunD dm y s ys → f ys = true) :
+    nextD dm (s + 2 - ws.length) ws f = true := by
+  rcases le_total a b with hab | hba
+  · exact nextD_two_sorted hab p h0 hd hnm h f hf
+  · have he : (if conj then andD dm a b else orD dm a b) = (if conj then andD dm b a else orD dm b a) := by
+      cases conj <;> simp [andD, orD, Nat.and_comm, Nat.or_comm]
+    have hnm' : (if conj then andD dm b a else orD dm b a) ∉ (b :: a :: rest) := by
+      rw [← he]; intro hm; exact hnm ((List.Perm.swap _ _ _).mem_iff.1 hm)
+    apply nextD_two_sorted (conj := conj) (ka := kb) (kb := ka) hba ((List.Perm.swap _ _ _).trans p)
+      (he ▸ h0) (he ▸ hd) hnm' _ f hf
+    rw [he] at h; apply Run.perm (List.Perm.cons _ ?_) h
+    cases ka <;> cases kb <;> simp [kept]; exact List.Perm.swap _ _ _
+
+theorem nextD_complete {dm y t ws} (h : RunD dm y t ws) :
+    ∀ s, t = s + 1 → ∀ zs, ws.Perm zs → ∀ f : List Nat → Bool,
+      (∀ ys, RunD dm y s ys → f ys = true) →
+      nextD dm (s + 2 - zs.length) zs f = true := by
+  induction h using Run.fold with
+  | done => simp
+  | perm p _ ih => intro s he zs q; exact ih s he zs (p.trans q)
+  | one save h0 hd hnm h _ => intro s he zs p f hf; cases he; exact nextD_one p h0 hd hnm h f hf
+  | two conj ka kb h0 hd hnm h _ => intro s he zs p f hf; cases he; exact nextD_two p h0 hd hnm h f hf
+theorem getD_mem {xs : List Nat} {i : Nat} (hi : i < xs.length) : xs.getD i 0 ∈ xs := by
+  rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi, Option.getD_some]
+  exact List.getElem_mem hi
+
+def gvN (w : List Nat) (g : Gate) : Nat :=
+  match g.op with
+  | .and => g.inputs.foldr (fun i acc => andD mask32 (w.getD i 0) acc) mask32
+  | .or  => g.inputs.foldr (fun i acc => orD mask32 (w.getD i 0) acc) 0
+  | .not => match g.inputs with | [] => mask32 | i :: _ => negD mask32 (w.getD i 0)
+  | _ => 0
+
+def execN (gs : List Gate) (w : List Nat) : List Nat :=
+  gs.foldl (fun l g => l ++ [gvN l g]) w
+
+theorem gvN_bit (w : List Nat) (g : Gate) (r : Nat) (hr : r < 32)
+    (hop : g.op ∈ ({GateOp.and, GateOp.or, GateOp.not} : Set GateOp)) :
+    (gvN w g).testBit r = g.op.eval (g.inputs.map fun i => (w.map (·.testBit r)).getD i false) := by
+  have hm : mask32.testBit r = true := by simp [mask32_bit, hr]
+  have hgd : ∀ i, (w.map (·.testBit r)).getD i false = (w.getD i 0).testBit r := by
+    intro i; simp only [List.getD_eq_getElem?_getD, List.getElem?_map]
+    cases w[i]? with | none => simp | some v => rfl
+  simp only [Set.mem_insert_iff, Set.mem_singleton_iff] at hop
+  rcases hop with h | h | h
+  · simp only [gvN, GateOp.eval, h]
+    induction g.inputs with
+    | nil => simp [hm]
+    | cons i l ih =>
+      rw [List.foldr_cons, List.map_cons, List.all_cons, id_eq, andD, Nat.testBit_and, Nat.testBit_and, hm, Bool.and_true, hgd, ih]
+  · simp only [gvN, GateOp.eval, h]
+    induction g.inputs with
+    | nil => simp
+    | cons i l ih =>
+      rw [List.foldr_cons, List.map_cons, List.any_cons, id_eq, orD, Nat.testBit_and, Nat.testBit_or, hm, Bool.and_true, hgd, ih]
+  · simp only [gvN, GateOp.eval, h]
+    cases g.inputs with
+    | nil => simp [hm]
+    | cons i l => simp only [List.map_cons, List.headD_cons, negD, Nat.testBit_and, Nat.testBit_xor, hm, Bool.and_true, Bool.xor_true, hgd]
+
+theorem execN_bit (gs : List Gate) (w : List Nat) (r : Nat) (hr : r < 32)
+    (hfan : ∀ g ∈ gs, g.op ∈ ({GateOp.and, GateOp.or, GateOp.not} : Set GateOp)) :
+    (execN gs w).map (·.testBit r) =
+      gs.foldl (fun l g => l ++ [g.op.eval (g.inputs.map fun i => l.getD i false)]) (w.map (·.testBit r)) := by
+  induction gs generalizing w with
+  | nil => rfl
+  | cons g gs ih =>
+    simp only [execN, List.foldl_cons] at ih ⊢
+    rw [ih _ (fun g' hg' => hfan g' (List.mem_cons_of_mem _ hg'))]
+    simp [gvN_bit w g r hr (hfan g List.mem_cons_self)]
+
+theorem execN_reach (gs : List Gate) (roots : List Nat)
+    (hfan : ∀ g ∈ gs, g.op ∈ ({GateOp.and, GateOp.or, GateOp.not} : Set GateOp) ∧ g.inputs.length ≤ 2) :
+    ∀ (p : Nat) (w bank : List Nat), NatReach mask32 roots p bank →
+      (∀ v ∈ w, Avail mask32 bank v) →
+      ∃ p' bank', p' ≤ p + gs.length ∧ NatReach mask32 roots p' bank' ∧
+        ∀ v ∈ execN gs w, Avail mask32 bank' v := by
+  induction gs with
+  | nil => intro p w bank hr hsup; exact ⟨p, bank, by omega, hr, hsup⟩
+  | cons g gs ih =>
+    intro p w bank hr hsup
+    have hav_gd : ∀ i, Avail mask32 bank (w.getD i 0) := by
+      intro i; by_cases hi : i < w.length
+      · exact hsup _ (getD_mem hi)
+      · rw [List.getD_eq_default _ _ (by omega)]; exact Or.inl (Or.inl (by simp))
+    -- Use gvN_step directly on roots=roots:
+    have hstep : ∃ p1 bank1, p1 ≤ p + 1 ∧ NatReach mask32 roots p1 bank1 ∧
+        (∀ v ∈ w ++ [gvN w g], Avail mask32 bank1 v) := by
+      have hg := hfan g List.mem_cons_self
+      simp only [Set.mem_insert_iff, Set.mem_singleton_iff] at hg
+      obtain ⟨hop, hlen⟩ := hg
+      have hand_m : ∀ a, andD mask32 a mask32 &&& mask32 = a &&& mask32 := fun a => by
+        simp [andD, Nat.and_assoc, Nat.and_self]
+      have hor_0 : ∀ a, orD mask32 a 0 &&& mask32 = a &&& mask32 := fun a => by
+        simp [orD, Nat.and_assoc, Nat.and_self]
+      have lift_w : ∀ z, (∀ v ∈ w, Avail mask32 (z :: bank) v) := fun z v hv => avail_cons z v (hsup v hv)
+      rcases hop with h | h | h
+      · rcases hgi : g.inputs with _ | ⟨i, _ | ⟨j, _ | ⟨k, l⟩⟩⟩
+        · exact ⟨p, bank, by omega, hr, fun v hv => by
+            rcases List.mem_append.1 hv with hv | hv; · exact hsup v hv
+            · rw [List.mem_singleton.1 hv]; exact Or.inl (Or.inr (by simp [gvN, h, hgi]))⟩
+        · exact ⟨p, bank, by omega, hr, fun v hv => by
+            rcases List.mem_append.1 hv with hv | hv; · exact hsup v hv
+            · rw [List.mem_singleton.1 hv]; simp only [gvN, h, hgi, List.foldr_cons, List.foldr_nil]
+              exact avail_of_eq (hand_m _).symm (hav_gd i)⟩
+        · refine ⟨p + 1, binD mask32 false (w.getD i 0) (w.getD j 0) :: bank, le_rfl,
+            Or.inr ⟨bank, _, _, false, rfl, hr, hav_gd i, hav_gd j⟩, fun v hv => ?_⟩
+          rcases List.mem_append.1 hv with hv | hv; · exact lift_w _ v hv
+          · rw [List.mem_singleton.1 hv]; simp only [gvN, h, hgi, List.foldr_cons, List.foldr_nil]
+            exact Or.inr ⟨_, List.mem_cons_self, by simp [binD, andD, Nat.and_assoc, Nat.and_self]⟩
+        · rw [hgi] at hlen; simp at hlen
+      · rcases hgi : g.inputs with _ | ⟨i, _ | ⟨j, _ | ⟨k, l⟩⟩⟩
+        · exact ⟨p, bank, by omega, hr, fun v hv => by
+            rcases List.mem_append.1 hv with hv | hv; · exact hsup v hv
+            · rw [List.mem_singleton.1 hv]; exact Or.inl (Or.inl (by simp [gvN, h, hgi]))⟩
+        · exact ⟨p, bank, by omega, hr, fun v hv => by
+            rcases List.mem_append.1 hv with hv | hv; · exact hsup v hv
+            · rw [List.mem_singleton.1 hv]; simp only [gvN, h, hgi, List.foldr_cons, List.foldr_nil]
+              exact avail_of_eq (hor_0 _).symm (hav_gd i)⟩
+        · refine ⟨p + 1, binD mask32 true (w.getD i 0) (w.getD j 0) :: bank, le_rfl,
+            Or.inr ⟨bank, _, _, true, rfl, hr, hav_gd i, hav_gd j⟩, fun v hv => ?_⟩
+          rcases List.mem_append.1 hv with hv | hv; · exact lift_w _ v hv
+          · rw [List.mem_singleton.1 hv]; simp only [gvN, h, hgi, List.foldr_cons, List.foldr_nil]
+            exact Or.inr ⟨_, List.mem_cons_self, by apply Nat.eq_of_testBit_eq; intro r; simp [binD, orD]; cases mask32.testBit r <;> simp⟩
+        · rw [hgi] at hlen; simp at hlen
+      · rcases hgi : g.inputs with _ | ⟨i, l⟩
+        · exact ⟨p, bank, by omega, hr, fun v hv => by
+            rcases List.mem_append.1 hv with hv | hv; · exact hsup v hv
+            · rw [List.mem_singleton.1 hv]; exact Or.inl (Or.inr (by simp [gvN, h, hgi]))⟩
+        · refine ⟨p + 1, negD mask32 (w.getD i 0) :: bank, le_rfl,
+            Or.inl ⟨bank, _, rfl, hr, hav_gd i⟩, fun v hv => ?_⟩
+          rcases List.mem_append.1 hv with hv | hv; · exact lift_w _ v hv
+          · rw [List.mem_singleton.1 hv]; simp only [gvN, h, hgi]; exact Or.inr ⟨_, List.mem_cons_self, rfl⟩
+    obtain ⟨p1, bank1, hp1, hr1, hsup1⟩ := hstep
+    obtain ⟨p2, bank2, hp2, hr2, hsup2⟩ := ih (fun g' hg' => hfan g' (List.mem_cons_of_mem _ hg')) p1 _ bank1 hr1 hsup1
+    exact ⟨p2, bank2, by simp; omega, hr2, hsup2⟩
+
+def dom : Nat := mask32
+def target : Nat := 0xfec8f000
+def roots : List Nat := [0xaaaaaaaa, 0xcccccccc, 0xf0f0f0f0, 0xff00ff00, 0xffff0000]
+
+def pairs : List (Nat × Nat) :=
+  [(3, 19), (4, 12), (5, 13), (6, 14), (6, 22), (7, 15), (7, 23), (8, 12), (9, 13), (9, 25), (10, 14), (10, 26), (11, 15), (11, 27), (17, 19), (17, 25), (18, 19), (18, 22), (18, 26), (20, 22), (20, 28), (21, 23), (21, 29), (24, 25), (24, 26), (24, 28), (0, 12), (1, 13), (1, 19), (1, 25), (2, 14), (2, 19), (2, 22), (2, 26), (3, 15), (3, 23), (3, 27), (4, 13), (4, 14), (4, 22), (4, 28), (5, 12), (5, 15), (5, 23), (5, 29), (6, 12), (6, 15), (6, 23), (6, 30), (7, 13), (7, 14), (7, 19), (7, 22), (7, 31), (8, 13), (8, 14), (8, 25), (8, 26), (8, 28), (9, 12), (9, 15), (9, 27), (9, 29), (10, 12), (10, 15), (10, 27), (10, 30), (11, 13), (11, 14), (11, 19), (11, 25), (11, 26), (11, 31), (16, 19), (16, 22)]
+
+private theorem dom_mask : dom &&& mask32 = dom := by decide +kernel
+private theorem target_mask : target &&& dom = target := by decide +kernel
+private theorem pairs_ok : pairs.all (fun p => dom.testBit p.1 && dom.testBit p.2 &&
+    !(target &&& dom).testBit p.1 && (target &&& dom).testBit p.2) = true := by decide +kernel
+
+/-- Exhaustively test frontier states, pruning any state that cannot distinguish selected rows. -/
+def check : Nat → List Nat → Bool
+  | 0, ws => ws == [target]
+  | k + 1, ws => coversP pairs (k + 1) ws && nextD dom (k + 2 - ws.length) ws (check k)
+
+private theorem check_sound {k : Nat} {ws : List Nat} (h : RunD dom target k ws) :
+    check k ws = true := by
+  induction k generalizing ws with
+  | zero => simp [check, zero_done h rfl]
+  | succ k ih =>
+    have hc := coversP_ok dom_mask pairs pairs_ok (show RunD dom (target &&& dom) (k+1) ws by simpa only [target_mask] using h)
+    simp only [check, Bool.and_eq_true]
+    exact ⟨hc, nextD_complete h k rfl ws (List.Perm.refl ws) _ (fun _ hh => ih hh)⟩
+
+set_option maxRecDepth 65536 in
+set_option maxHeartbeats 0 in
+private theorem no4 : check 4 roots = false := by decide +kernel
+
+set_option maxRecDepth 65536 in
+set_option maxHeartbeats 0 in
+private theorem no5 : check 5 roots = false := by decide +kernel
+
+set_option maxRecDepth 65536 in
+set_option maxHeartbeats 0 in
+private theorem no6 : check 6 roots = false := by decide +kernel
+
+private theorem roots_nodup : roots.Nodup := by decide +kernel
+private theorem roots_mask : roots.map (· &&& dom) = roots := by decide +kernel
+
+/-- Sensitivity rows certify that every root is individually required. -/
+private theorem root_sensitivity : ∀ w : Fin 5,
+    ∃ a b : Fin 32, dom.testBit a.val = true ∧ dom.testBit b.val = true ∧
+      target.testBit a.val ≠ target.testBit b.val ∧
+      ∀ j : Fin 5, j ≠ w → (roots.getD j.val 0).testBit a.val = (roots.getD j.val 0).testBit b.val := by
+  decide +kernel
+
+private theorem roots_required {k : Nat} {ws : List Nat} (hsub : ∀ w ∈ ws, w ∈ roots)
+    (h : RunD dom target k ws) : ∀ w ∈ roots, w ∈ ws := by
+  intro w hw
+  by_contra hn
+  obtain ⟨i, hi, he⟩ := List.getElem_of_mem hw
+  have hi' : i < 5 := hi
+  obtain ⟨a, b, ha, hb, hd, hs⟩ := root_sensitivity ⟨i, hi'⟩
+  apply hd (runD_bits dom_mask h a.val b.val ha hb ?_)
+  intro p hp
+  obtain ⟨j, hj, he'⟩ := List.getElem_of_mem (hsub p hp)
+  have hj' : j < 5 := hj
+  have hij : (⟨j, hj'⟩ : Fin 5) ≠ ⟨i, hi'⟩ := by
+    intro heq
+    have heq' : j = i := congrArg Fin.val heq
+    subst j
+    have same : p = w := he'.symm.trans he
+    exact hn (same ▸ hp)
+  have hh := hs ⟨j, hj'⟩ hij
+  rw [List.getD_eq_getElem _ _ hj, he'] at hh
+  exact hh
+
+private theorem frontier_lower : Lower dom roots target 7 := by
+  intro p bank hr ha
+  have hnc : ¬ IsConst dom target := by unfold IsConst; decide +kernel
+  obtain ⟨k, ws, hk, hnd, hsub, h⟩ := reach_to_run dom_mask hnc hr ha
+  rw [roots_mask] at hsub
+  rw [target_mask] at h
+  have hmem := roots_required hsub h
+  have hperm : ws.Perm roots := (List.perm_ext_iff_of_nodup hnd roots_nodup).2
+    (fun w => ⟨hsub w, hmem w⟩)
+  have hrun := Run.perm hperm h
+  have htrue := check_sound hrun
+  have hlen := run_len hrun
+  change 5 ≤ k + 1 at hlen
+  by_contra hp
+  have hk' : k = 4 ∨ k = 5 ∨ k = 6 := by omega
+  rcases hk' with rfl | rfl | rfl
+  · rw [no4] at htrue; contradiction
+  · rw [no5] at htrue; contradiction
+  · rw [no6] at htrue; contradiction
+
+private theorem roots_bits : ∀ r : Fin 32, roots.map (·.testBit r.val) =
+    List.ofFn (fun i : Fin 5 => r.val.testBit i.val) := by decide +kernel
+
+/-- A five-input circuit that computes the prescribed row table has at least seven gates. -/
+theorem lower5 (f : (Fin 5 → Bool) → Bool)
+    (hT : ∀ r : Fin 32, target.testBit r.val = f (fun i => r.val.testBit i.val)) :
+    ∀ t : Nat, HasCircuitSize 5 f t → 7 ≤ t := by
+  rintro t ⟨C, hfan, hsz, hev⟩
+  have hsup0 : ∀ v ∈ roots, Avail mask32 roots v := fun v hv => Or.inr ⟨v, hv, rfl⟩
+  obtain ⟨p, bank, hp, hr, hsup⟩ := execN_reach C.gates roots hfan 0 roots roots rfl hsup0
+  have hout : (execN C.gates roots).getD C.output 0 &&& dom = target &&& dom := by
+    apply Nat.eq_of_testBit_eq; intro r
+    rw [Nat.testBit_and, Nat.testBit_and, show dom.testBit r = decide (r < 32) by
+      exact Nat.testBit_two_pow_sub_one (n := 32) (i := r)]
+    by_cases hlt : r < 32
+    · simp only [hlt, decide_true, Bool.and_true]
+      have h1 := execN_bit C.gates roots r (by omega) (fun g hg => (hfan g hg).1)
+      have h2 := congrArg (fun l => l.getD C.output false) h1
+      rw [roots_bits ⟨r, hlt⟩] at h2
+      have hgd : ((execN C.gates roots).map (·.testBit r)).getD C.output false =
+          ((execN C.gates roots).getD C.output 0).testBit r := by
+        simp only [List.getD_eq_getElem?_getD, List.getElem?_map]
+        cases (execN C.gates roots)[C.output]? with | none => simp | some v => rfl
+      rw [hgd] at h2
+      have h3 : (C.wires (List.ofFn (fun i : Fin 5 => r.testBit i.val))).getD C.output false =
+          f (fun i => r.testBit i.val) := hev _
+      exact h2.trans (h3.trans (hT ⟨r, hlt⟩).symm)
+    · simp [hlt]
+  have hav_out : Avail dom bank ((execN C.gates roots).getD C.output 0) := by
+    by_cases hi : C.output < (execN C.gates roots).length
+    · exact hsup _ (getD_mem hi)
+    · rw [List.getD_eq_default _ _ (by omega)]; exact Or.inl (Or.inl (by simp))
+  have h7 := frontier_lower p bank hr (avail_of_eq hout hav_out)
+  have := hsz
+  change C.gates.length ≤ t at this
+  omega
+
+
+end PEqualNP.Outside.V_meta_107972__k10_aux.Frontier
+
+namespace PEqualNP.Outside.V_meta_107972__k10_aux
+
+open PEqualNP.CircuitLowerBounds PEqualNP.MetaComplexity
+
+def target (x : Fin 7 → Bool) : Bool :=
+  (340282346400826156939241584363617386496 : ℕ).testBit (tableIndex x)
+
+/-- Two branches cover the low cofactor and the additional high-cofactor edges. -/
+private def witness : Circuit := ⟨[
+  ⟨.and, [1, 6]⟩,
+  ⟨.or, [4, 7]⟩,
+  ⟨.or, [0, 8]⟩,
+  ⟨.and, [5, 8]⟩,
+  ⟨.or, [5, 8]⟩,
+  ⟨.and, [2, 11]⟩,
+  ⟨.and, [3, 9]⟩,
+  ⟨.or, [12, 13]⟩,
+  ⟨.and, [6, 14]⟩,
+  ⟨.or, [10, 15]⟩], 16⟩
+
+set_option maxRecDepth 65536 in
+set_option maxHeartbeats 0 in
+theorem upper : HasCircuitSize 7 target 10 :=
+  ⟨witness, by simp [witness, FanInTwo], by decide, by decide +kernel⟩
+
+end PEqualNP.Outside.V_meta_107972__k10_aux
+
+namespace PEqualNP.Outside.V_meta_107972__k10_aux
+
+open PEqualNP.CircuitLowerBounds PEqualNP.MetaComplexity
+
+def inputIndex (x : Fin n → Bool) : Nat := ∑ i : Fin n, if x i then 2 ^ i.val else 0
+
+def target7 (x : Fin 7 → Bool) : Bool :=
+  Nat.testBit 340282346400826156939241584363617386496 (inputIndex x)
+
+-- Place after the draft target7/inputIndex definitions and two-gate helper.
+namespace JReduction
+
+/-- Relabel original inputs [0,1,2,3,4,5,6] into [1,2,4,5,6,3,0]. -/
+def perm (i : Fin 7) : Fin 7 := ![6, 0, 1, 5, 2, 3, 4] i
+
+def F (x : Fin 7 → Bool) : Bool := target7 (x ∘ perm)
+def F0 (c : Bool) (x : Fin 6 → Bool) : Bool := F (Fin.snoc x c)
+def J (x : Fin 5 → Bool) : Bool := Nat.testBit 0xfec8f000 (inputIndex x)
+
+theorem depF : ∃ x : Fin 7 → Bool,
+    F (Function.update x (Fin.last 6) (!x (Fin.last 6))) ≠ F x := by
+  refine ⟨fun i => i.val = 4 || i.val = 5, ?_⟩
+  decide +kernel
+
+theorem ncF : ∀ c : Bool, ∃ y z : Fin 6 → Bool,
+    F (Fin.snoc y c) ≠ F (Fin.snoc z c) := by
+  intro c
+  refine ⟨fun _ => false, fun _ => true, ?_⟩
+  cases c <;> decide +kernel
+
+theorem depF0 (c : Bool) : ∃ x : Fin 6 → Bool,
+    F0 c (Function.update x (Fin.last 5) (!x (Fin.last 5))) ≠ F0 c x := by
+  refine ⟨fun i => i.val = 0 || i.val = 4, ?_⟩
+  cases c <;> decide +kernel
+
+theorem ncF0 (c : Bool) : ∃ y z : Fin 5 → Bool,
+    F0 c (Fin.snoc y false) ≠ F0 c (Fin.snoc z false) := by
+  refine ⟨fun _ => false, fun _ => true, ?_⟩
+  cases c <;> decide +kernel
+
+theorem J_eq (c : Bool) : (fun y : Fin 5 → Bool => F0 c (Fin.snoc y false)) = J := by
+  apply funext
+  cases c <;> decide +kernel
+
+theorem reduce (s : Nat) (h : HasCircuitSize 7 target7 (s + 3)) : HasCircuitSize 5 J s := by
+  have a : HasCircuitSize 7 F (s + 3) := Relabel.relabel_size perm target7 (s + 3) h
+  obtain ⟨c, q, hq, b⟩ := Cofactor.gate_elim_two 6 F (s + 3) depF ncF a
+  obtain ⟨C, hok, hlen, hval⟩ := b
+  have b' : HasCircuitSize 6 (F0 c) (s + 1) := ⟨C, hok, by omega, hval⟩
+  have e := Cofactor.gate_elim 5 (F0 c) false s (depF0 c) (ncF0 c) b'
+  rw [J_eq c] at e
+  exact e
+
+theorem J_bits : ∀ r : Fin 32,
+    (0xfec8f000 : Nat).testBit r.val = J (fun i => r.val.testBit i.val) := by
+  decide +kernel
+
+end JReduction
+
+theorem lower (t : Nat) (h : HasCircuitSize 7 target t) : 10 ≤ t := by
+  by_contra! ht
+  obtain ⟨C, hfan, hsize, hval⟩ := h
+  have h9 : HasCircuitSize 7 target7 (6 + 3) := ⟨C, hfan, by omega, hval⟩
+  have h6 := JReduction.reduce 6 h9
+  have h7 := Frontier.lower5 JReduction.J JReduction.J_bits 6 h6
+  omega
+
+end PEqualNP.Outside.V_meta_107972__k10_aux
+
+theorem PEqualNP.Outside.V_meta_107972__k10 :
+  PEqualNP.MetaComplexity.HasCircuitSize 7 (fun x : Fin 7 → Bool => (340282346400826156939241584363617386496 : ℕ).testBit (PEqualNP.MetaComplexity.tableIndex x)) 10 ∧
+  ∀ t : ℕ, PEqualNP.MetaComplexity.HasCircuitSize 7 (fun x : Fin 7 → Bool => (340282346400826156939241584363617386496 : ℕ).testBit (PEqualNP.MetaComplexity.tableIndex x)) t → 10 ≤ t := by
+  exact ⟨PEqualNP.Outside.V_meta_107972__k10_aux.upper, PEqualNP.Outside.V_meta_107972__k10_aux.lower⟩
