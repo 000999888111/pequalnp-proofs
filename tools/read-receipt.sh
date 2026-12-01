@@ -4,7 +4,7 @@
 # with GITHUB_REPOSITORY, PR, GAP, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, GITHUB_SHA set by the runner and CHECK_RECORD
 # from the check job's output. READ=rd-2 also requires CHECK_ORIGIN from that same check. Prints ONE line, the receipt, canonical JSON of at most 8192 bytes:
 #   READ-RECEIPT {"authorized":...,"check":{...},...,"producer":{...},...}
-# 1. No receipt (exit 1) unless the run values, the identity this job read, the bytes (their blob again) and the check
+# 1. No receipt (exit 1) unless (kind check, refute, reduce or surplus: SURPLUS-READ, 1 Dec, a surplus record was refused here and 1,460 accepted surplus runs had no receipt) the run values, the identity this job read, the bytes (their blob again) and the check
 #    record all agree: the record must be ACCEPTED for this pull request, gap, file, head and blob, and its file_sha256
 #    (hashed by the check job before its outside step) must be the sha256 of the bytes read here.
 # 2. The parse's line is taken only when its status is 0 and it is ONE line of at most 8192 bytes whose every field is
@@ -24,7 +24,7 @@ sha=$(sha256sum "$f" | cut -d' ' -f1)
     def h64: type == "string" and test("^[0-9a-f]{64}$");
     (keys == ["blob","children","children_sha256","file","file_sha256","gap","head","kind","last_sha256","manifest_sha256","pr","statement_sha256","verdict"])
     and .verdict == "ACCEPTED" and .pr == $pr and .gap == $gap and .file == $path and .head == $head and .blob == $blob and .file_sha256 == $sha
-    and (.kind | IN("check","refute","reduce")) and (.statement_sha256 | h64) and (.manifest_sha256 | h64) and (.children_sha256 | h64) and (.last_sha256 | h64)
+    and (.kind | IN("check","refute","reduce","surplus")) and (.statement_sha256 | h64) and (.manifest_sha256 | h64) and (.children_sha256 | h64) and (.last_sha256 | h64)
     and (.children | type == "number" and floor == .) and (if .kind == "reduce" then (.children >= 2 and .children <= 4) else .children == 0 end)' > /dev/null 2>&1 \
   || { echo "READ-JOB: the check record is missing, not ACCEPTED, or names other bytes; no receipt"; exit 1; }
 vocab=$(mktemp); trap 'rm -f "$vocab"' EXIT
