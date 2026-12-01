@@ -1,0 +1,2442 @@
+import PEqualNP.Defs
+
+namespace PEqualNP.Outside.V_meta_103761__k11_aux
+
+namespace AtlasAntitone
+
+open PEqualNP.CircuitLowerBounds PEqualNP.MetaComplexity
+
+private def banksLe (x y : List Bool) : Prop :=
+  x.length = y.length ∧ ∀ i, x.getD i false = true → y.getD i false = true
+
+private def appendGate (wires : List Bool) (gate : Gate) : List Bool :=
+  wires ++ [gate.op.eval (gate.inputs.map fun i => wires.getD i false)]
+
+private theorem gateValueLe (gate : Gate) (op : gate.op = .and ∨ gate.op = .or)
+    {x y : List Bool} (inputLe : banksLe x y)
+    (oldTrue : gate.op.eval (gate.inputs.map fun i => x.getD i false) = true) :
+    gate.op.eval (gate.inputs.map fun i => y.getD i false) = true := by
+  rcases op with op | op <;> rw [op] at oldTrue ⊢ <;> simp [GateOp.eval] at oldTrue ⊢
+  · intro i hi
+    exact inputLe.2 i (oldTrue i hi)
+  · obtain ⟨i, hi, active⟩ := oldTrue
+    exact ⟨i, hi, inputLe.2 i active⟩
+
+private theorem banksLe_appendGate (gate : Gate) (op : gate.op = .and ∨ gate.op = .or)
+    {x y : List Bool} (inputLe : banksLe x y) :
+    banksLe (appendGate x gate) (appendGate y gate) := by
+  refine ⟨by simp [appendGate, inputLe.1], ?_⟩
+  intro i oldTrue
+  by_cases oldWire : i < x.length
+  · have newWire : i < y.length := inputLe.1 ▸ oldWire
+    rw [appendGate, List.getD_append _ _ _ _ oldWire] at oldTrue
+    rw [appendGate, List.getD_append _ _ _ _ newWire]
+    exact inputLe.2 i oldTrue
+  · have notNewWire : ¬ i < y.length := inputLe.1 ▸ oldWire
+    rw [appendGate, List.getD_append_right _ _ _ _ (Nat.le_of_not_gt oldWire)] at oldTrue
+    rw [appendGate, List.getD_append_right _ _ _ _ (Nat.le_of_not_gt notNewWire), ← inputLe.1]
+    cases h : i - x.length with
+    | zero =>
+      simp only [h, List.getD_cons_zero] at oldTrue ⊢
+      exact gateValueLe gate op inputLe oldTrue
+    | succ j => simp [h] at oldTrue
+
+private theorem banksLe_fold (gates : List Gate)
+    (basis : ∀ gate ∈ gates, gate.op = .and ∨ gate.op = .or) (x y : List Bool)
+    (inputLe : banksLe x y) :
+    banksLe (gates.foldl appendGate x) (gates.foldl appendGate y) := by
+  induction gates generalizing x y with
+  | nil => exact inputLe
+  | cons gate rest ih =>
+    exact ih (fun g hg => basis g (List.mem_cons_of_mem _ hg)) _ _
+      (banksLe_appendGate gate (basis gate (by simp)) inputLe)
+
+theorem eval_mono_noNot (circuit : Circuit) (fan : FanInTwo circuit)
+    (noNot : ∀ gate ∈ circuit.gates, gate.op ≠ .not) {n : Nat} {x y : Fin n → Bool}
+    (inputLe : ∀ i, x i = true → y i = true)
+    (oldTrue : circuit.eval (List.ofFn x) = true) : circuit.eval (List.ofFn y) = true := by
+  have basis (gate : Gate) (member : gate ∈ circuit.gates) :
+      gate.op = .and ∨ gate.op = .or := by
+    have ops := (fan gate member).1
+    simp only [Set.mem_insert_iff, Set.mem_singleton_iff] at ops
+    rcases ops with gateAnd | gateOr | gateNot
+    · exact Or.inl gateAnd
+    · exact Or.inr gateOr
+    · exact (noNot gate member gateNot).elim
+  have inputBanks : banksLe (List.ofFn x) (List.ofFn y) := by
+    refine ⟨by simp, ?_⟩
+    intro i active
+    by_cases inRange : i < n
+    · have inX : i < (List.ofFn x).length := by simpa using inRange
+      have inY : i < (List.ofFn y).length := by simpa using inRange
+      rw [List.getD_eq_getElem _ _ inX, List.getElem_ofFn] at active
+      rw [List.getD_eq_getElem _ _ inY, List.getElem_ofFn]
+      exact inputLe ⟨i, inRange⟩ active
+    · have missing : (List.ofFn x).length ≤ i := by simpa using Nat.le_of_not_gt inRange
+      rw [List.getD_eq_default _ _ missing] at active
+      contradiction
+  exact (banksLe_fold circuit.gates basis _ _ inputBanks).2 circuit.output oldTrue
+
+theorem exists_not_of_drop (circuit : Circuit) (fan : FanInTwo circuit)
+    {n : Nat} {x y : Fin n → Bool} (inputLe : ∀ i, x i = true → y i = true)
+    (oldTrue : circuit.eval (List.ofFn x) = true)
+    (newFalse : circuit.eval (List.ofFn y) = false) :
+    ∃ gate ∈ circuit.gates, gate.op = .not := by
+  by_contra absent
+  have noNot : ∀ gate ∈ circuit.gates, gate.op ≠ .not :=
+    fun gate member isNot => absent ⟨gate, member, isNot⟩
+  have inconsistent := eval_mono_noNot circuit fan noNot inputLe oldTrue
+  rw [newFalse] at inconsistent
+  contradiction
+
+theorem exists_not_of_constant_drop (circuit : Circuit) (fan : FanInTwo circuit)
+    {n : Nat} {f : (Fin n → Bool) → Bool}
+    (compute : ∀ x, circuit.eval (List.ofFn x) = f x)
+    (atZero : f (fun _ => false) = true) (atOne : f (fun _ => true) = false) :
+    ∃ gate ∈ circuit.gates, gate.op = .not :=
+  exists_not_of_drop circuit fan (fun _ _ => rfl)
+    ((compute (fun _ => false)).trans atZero) ((compute (fun _ => true)).trans atOne)
+
+end AtlasAntitone
+
+namespace AtlasEight.Restrict
+
+
+-- Adapted from L-meta-9349, L-meta-9129, TableSearch and ExactMaj3.
+lemma lLC {α:Type _} {a : α} {l:List α}:(a::l).length=l.length+1:=List.length_cons
+lemma lLA {α:Type _} {l1 l2:List α}:(l1++l2).length=l1.length+l2.length:=List.length_append
+lemma fUN {α:Type _} [DecidableEq α] {β : α->Sort _} {f:∀ a,β a} {a b : α} {v : β a} (h:b≠a):Function.update f a v b=f b:=Function.update_of_ne h v f
+lemma fUS {α:Type _} [DecidableEq α] {β : α->Sort _} {f:∀ a,β a} {a : α} {v : β a}:Function.update f a v a=v:=Function.update_self a v f
+lemma nAA (a b d:Nat):a+b+d=a+(b+d):=Nat.add_assoc a b d
+lemma lMMp {α β γ:Type _} {g : β->γ} {f : α->β} {l:List α}:(l.map f).map g=l.map (g ∘ f):=List.map_map
+lemma lGD {α:Type _} (l:List α) (d : α) {i:Nat} (h:l.length<=i):l.getD i d=d:=List.getD_eq_default l d h
+open PEqualNP.CircuitLowerBounds PEqualNP.MetaComplexity
+
+abbrev BFn (n : ℕ) := (Fin n → Bool) → Bool
+def q3 (gs:List Gate) (w:List Bool):List Bool :=
+ gs.foldl (fun w g => w++[g.op.eval (g.inputs.map fun i => w.getD i false)]) w
+lemma zd (gs gs':List Gate) (w:List Bool) :
+   q3 (gs++gs') w=q3 gs' (q3 gs w):=by
+ simp [q3,List.foldl_append]
+lemma y1 (gs:List Gate):∀ w:List Bool,
+   ∃ t:List Bool,q3 gs w=w++t/\t.length=gs.length:=by
+ induction gs with
+ | nil => intro w;exact ⟨[],by simp [q3],rfl⟩
+ | cons g gs ih =>
+   intro w
+   obtain ⟨t,ht,hl⟩:=ih (w++[g.op.eval (g.inputs.map fun i => w.getD i false)])
+   refine ⟨g.op.eval (g.inputs.map fun i => w.getD i false)::t,?_,by simp [hl]⟩
+   have:q3 (g::gs) w
+       = q3 gs (w++[g.op.eval (g.inputs.map fun i => w.getD i false)]):=rfl
+   rw [this,ht];simp
+lemma qu (gs:List Gate) (w:List Bool) :
+   (q3 gs w).length=w.length+gs.length:=by
+ obtain ⟨t,ht,hl⟩:=y1 gs w
+ rw [ht];simp [hl]
+def Ok (g:Gate):Prop :=
+ g.op ∈ ({GateOp.and,GateOp.or,GateOp.not}:Set GateOp)/\g.inputs.length<=2
+lemma q8 {α:Type} (L:List α) (S d : α) (j : ℕ) (h:j≠L.length) :
+   (L++[S]).getD j d=L.getD j d:=by
+ by_cases hj:j < L.length
+ . exact List.getD_append _ _ _ _ hj
+ . rw [lGD _ _ (by simp;omega),lGD _ _ (by omega)]
+lemma z0 {α:Type} (L:List α) (S d : α):(L++[S]).getD L.length d=S:=by
+ simp
+lemma z2 {α:Type} (L:List α) (S d : α) (k : ℕ) (h:L.length=k) :
+   (L++[S]).getD k d=S:=by
+ subst h;simp
+def yb {n : ℕ} (L:List (Finset (Fin n))) (g:Gate):Finset (Fin n) :=
+ (g.inputs.map fun a => L.getD a ∅).foldr (· ∪ ·) ∅
+lemma q71 {n : ℕ} (l:List ℕ) (F : ℕ->Finset (Fin n)) (i:Fin n) :
+   i ∈ (l.map F).foldr (· ∪ ·) ∅ ↔ ∃ a ∈ l,i ∈ F a:=by
+ induction l with
+ | nil => simp
+ | cons b l ih => simp [ih]
+lemma kf {n : ℕ} (L:List (Finset (Fin n))) (g:Gate) (i:Fin n) :
+   i ∈ yb L g ↔ ∃ a ∈ g.inputs,i ∈ L.getD a ∅ :=
+ q71 _ _ _
+def zb {n : ℕ} (gs:List Gate) (L:List (Finset (Fin n))):List (Finset (Fin n)) :=
+ gs.foldl (fun L g => L++[yb L g]) L
+def qr (n : ℕ):List (Finset (Fin n)):=List.ofFn fun i:Fin n => {i}
+def q207 {n : ℕ} (x y:Fin n->Bool) (L:List (Finset (Fin n))) (w w':List Bool):Prop :=
+ L.length=w.length/\w.length=w'.length /\
+   ∀ j : ℕ,(∀ i ∈ L.getD j ∅,x i=y i)->w.getD j false=w'.getD j false
+lemma k6 {n : ℕ} (x y:Fin n->Bool) (gs:List Gate) :
+   ∀ (L:List (Finset (Fin n))) (w w':List Bool),q207 x y L w w' ->
+     q207 x y (zb gs L) (q3 gs w) (q3 gs w'):=by
+ induction gs with
+ | nil => intro L w w' h;exact h
+ | cons g gs ih =>
+   intro L w w' h
+   obtain ⟨h1,h2,h3⟩:=h
+   apply ih (L++[yb L g])
+     (w++[g.op.eval (g.inputs.map fun i => w.getD i false)])
+     (w'++[g.op.eval (g.inputs.map fun i => w'.getD i false)])
+   refine ⟨by simp [h1],by simp [h2],?_⟩
+   intro j hj
+   by_cases hjl:j=L.length
+   . subst hjl
+     rw [z0] at hj
+     rw [h1,z0,h2,z0]
+     congr 1
+     apply List.map_congr_left
+     intro a ha
+     exact h3 a (fun i hi => hj i ((kf L g i).2 ⟨a,ha,hi⟩))
+   . rw [q8 _ _ _ _ hjl] at hj
+     rw [q8 _ _ _ _ (by omega),q8 _ _ _ _ (by omega)]
+     exact h3 j hj
+lemma j4 {n : ℕ} (x y:Fin n->Bool) :
+   q207 x y (qr n) (List.ofFn x) (List.ofFn y):=by
+ refine ⟨by simp [qr],by simp,?_⟩
+ intro j hj
+ by_cases hjn:j < n
+ . have hx:x ⟨j,hjn⟩=y ⟨j,hjn⟩:=hj _ (by simp [qr,hjn])
+   simp [hjn,hx]
+ . rw [lGD _ _ (by simp;omega),lGD _ _ (by simp;omega)]
+def vg (g:Gate):Gate :=
+ match g.op with
+ | GateOp.not => ⟨GateOp.not,g.inputs.take 1⟩
+ | _ => g
+lemma q107 (g:Gate) (F : ℕ->Bool) :
+   (vg g).op.eval ((vg g).inputs.map F)=g.op.eval (g.inputs.map F):=by
+ obtain ⟨op,inputs⟩:=g
+ cases op <;> simp only [vg]
+ cases inputs <;> simp [GateOp.eval]
+def NOk (g:Gate):Prop:=Ok g/\(g.op=GateOp.not->g.inputs.length<=1)
+lemma q45 (g:Gate) (h:Ok g):NOk (vg g):=by
+ obtain ⟨op,inputs⟩:=g
+ obtain ⟨hop,hlen⟩:=h
+ rcases hop with h | h | h
+ . have:op=GateOp.and:=h
+   subst this;exact ⟨⟨Or.inl rfl,hlen⟩,by simp [vg]⟩
+ . have:op=GateOp.or:=h
+   subst this;exact ⟨⟨Or.inr (Or.inl rfl),hlen⟩,by simp [vg]⟩
+ . have:op=GateOp.not:=h
+   subst this
+   refine ⟨⟨Or.inr (Or.inr rfl),?_⟩,fun _ => ?_⟩ <;> simp [vg]
+lemma jd (gs:List Gate):∀ w:List Bool,
+   q3 (gs.map vg) w=q3 gs w:=by
+ induction gs with
+ | nil => intro w;rfl
+ | cons g gs ih =>
+   intro w
+   have s1:q3 ((g::gs).map vg) w=q3 (gs.map vg)
+       (w++[(vg g).op.eval ((vg g).inputs.map fun i => w.getD i false)]):=rfl
+   have s2:q3 (g::gs) w
+       = q3 gs (w++[g.op.eval (g.inputs.map fun i => w.getD i false)]):=rfl
+   rw [s1,s2,q107,ih]
+abbrev Stat:=Sum Bool ℕ
+def ze (w:List Bool):Stat->Bool
+ | Sum.inl c => c
+ | Sum.inr j => w.getD j false
+def qn (m : ℕ):Stat->Prop
+ | Sum.inl _ => True
+ | Sum.inr j => j < m
+def wr (m : ℕ):List Stat->Option Gate × Stat
+ | [] => (none,Sum.inl true)
+ | Sum.inl c::_ => (none,Sum.inl (!c))
+ | Sum.inr j::_ => (some ⟨GateOp.not,[j]⟩,Sum.inr m)
+def ko (m : ℕ):List Stat->Option Gate × Stat
+ | [] => (none,Sum.inl true)
+ | [Sum.inl c] => (none,Sum.inl c)
+ | [Sum.inr j] => (none,Sum.inr j)
+ | [Sum.inl c,Sum.inl d] => (none,Sum.inl (c&&d))
+ | [Sum.inl c,Sum.inr j] => (none,bif c then Sum.inr j else Sum.inl false)
+ | [Sum.inr j,Sum.inl c] => (none,bif c then Sum.inr j else Sum.inl false)
+ | [Sum.inr j,Sum.inr k] => (some ⟨GateOp.and,[j,k]⟩,Sum.inr m)
+ | _ => (none,Sum.inl false)
+def ji (m : ℕ):List Stat->Option Gate × Stat
+ | [] => (none,Sum.inl false)
+ | [Sum.inl c] => (none,Sum.inl c)
+ | [Sum.inr j] => (none,Sum.inr j)
+ | [Sum.inl c,Sum.inl d] => (none,Sum.inl (c||d))
+ | [Sum.inl c,Sum.inr j] => (none,bif c then Sum.inl true else Sum.inr j)
+ | [Sum.inr j,Sum.inl c] => (none,bif c then Sum.inl true else Sum.inr j)
+ | [Sum.inr j,Sum.inr k] => (some ⟨GateOp.or,[j,k]⟩,Sum.inr m)
+ | _ => (none,Sum.inl false)
+def qg (op:GateOp) (m : ℕ) (ins:List Stat):Option Gate × Stat :=
+ match op with
+ | GateOp.and => ko m ins
+ | GateOp.or => ji m ins
+ | GateOp.not => wr m ins
+ | _ => (none,Sum.inl false)
+lemma q151 (op:GateOp) (m : ℕ) (ins:List Stat) :
+   ∀ g ∈ (qg op m ins).1,Ok g:=by
+ intro g hg
+ cases op <;> simp only [qg] at hg
+ . rcases ins with _ | ⟨a,_ | ⟨b,_ | ⟨c,l⟩⟩⟩ <;> (try cases a) <;> (try cases b) <;>
+     simp_all [ko, Ok]
+   subst g
+   simp
+ . rcases ins with _ | ⟨a,_ | ⟨b,_ | ⟨c,l⟩⟩⟩ <;> (try cases a) <;> (try cases b) <;>
+     simp_all [ji, Ok]
+   subst g
+   simp
+ . rcases ins with _ | ⟨a,l⟩ <;> (try cases a) <;>
+     simp_all [wr, Ok]
+   subst g
+   simp
+ . simp at hg
+ . simp at hg
+lemma jh (op:GateOp) (m : ℕ) (ins:List Stat)
+   (hop:op=GateOp.and\/op=GateOp.or\/op=GateOp.not) (hlen:ins.length<=2)
+   (hnot:op=GateOp.not->ins.length<=1) (hc:∃ c,Sum.inl c ∈ ins) :
+   (qg op m ins).1=none:=by
+ obtain ⟨c,hc⟩:=hc
+ rcases hop with rfl | rfl | rfl
+ . rcases ins with _ | ⟨a,_ | ⟨b,_ | ⟨d,l⟩⟩⟩ <;> (try cases a) <;> (try cases b) <;>
+     simp_all [qg,ko]
+ . rcases ins with _ | ⟨a,_ | ⟨b,_ | ⟨d,l⟩⟩⟩ <;> (try cases a) <;> (try cases b) <;>
+     simp_all [qg,ji]
+ . have:=hnot rfl
+   rcases ins with _ | ⟨a,_ | ⟨b,l⟩⟩ <;> (try cases a) <;> simp_all [qg,wr]
+lemma kn (op:GateOp) (hop:op=GateOp.and\/op=GateOp.or\/op=GateOp.not)
+   (w:List Bool) (ins:List Stat) (hlen:ins.length<=2)
+   (hv:∀ s ∈ ins,qn w.length s) :
+   qn (w.length+(qg op w.length ins).1.toList.length) (qg op w.length ins).2 /\
+   ze (q3 (qg op w.length ins).1.toList w) (qg op w.length ins).2
+     = op.eval (ins.map (ze w)):=by
+ rcases hop with rfl | rfl | rfl
+ . rcases ins with _ | ⟨a,_ | ⟨b,_ | ⟨d,l⟩⟩⟩
+   . simp [qg,ko,qn,ze,GateOp.eval]
+   . cases a <;> simp_all [qg,ko,qn,ze,GateOp.eval,q3]
+   . cases a <;> cases b <;> (rename_i c e; cases c) <;> cases e <;>
+       simp_all [qg,ko,qn,ze,GateOp.eval,q3]
+   . simp at hlen
+ . rcases ins with _ | ⟨a,_ | ⟨b,_ | ⟨d,l⟩⟩⟩
+   . simp [qg,ji,qn,ze,GateOp.eval]
+   . cases a <;> simp_all [qg,ji,qn,ze,GateOp.eval,q3]
+   . cases a <;> cases b <;> (rename_i c e; cases c) <;> cases e <;>
+       simp_all [qg,ji,qn,ze,GateOp.eval,q3]
+   . simp at hlen
+ . rcases ins with _ | ⟨a,l⟩
+   . simp [qg,wr,qn,ze,GateOp.eval]
+   . cases a <;> simp_all [qg,wr,qn,ze,GateOp.eval,q3]
+def qa (n : ℕ) (acc:List Stat × List Gate) (g:Gate):List Stat × List Gate :=
+ (acc.1++[(qg g.op (n+acc.2.length)
+     (g.inputs.map fun i => acc.1.getD i (Sum.inl false))).2],
+   acc.2++(qg g.op (n+acc.2.length)
+     (g.inputs.map fun i => acc.1.getD i (Sum.inl false))).1.toList)
+def elim (n : ℕ) (gs:List Gate) (acc:List Stat × List Gate):List Stat × List Gate :=
+ gs.foldl (qa n) acc
+lemma k4 (n : ℕ) (g:Gate) (gs:List Gate) (acc:List Stat × List Gate) :
+   elim n (g::gs) acc=elim n gs (qa n acc g):=rfl
+lemma jz (n : ℕ) (pre post:List Gate) (acc:List Stat × List Gate) :
+   elim n (pre++post) acc=elim n post (elim n pre acc):=by
+ simp [elim,List.foldl_append]
+lemma q50 (n : ℕ) (gs:List Gate):∀ acc:List Stat × List Gate,
+   (elim n gs acc).1.length=acc.1.length+gs.length:=by
+ induction gs with
+ | nil => intro acc;rfl
+ | cons g gs ih =>
+   intro acc
+   rw [k4,ih]
+   simp only [qa,lLA,lLC,List.length_nil]
+   omega
+lemma wy (n k : ℕ) (d:Stat) (gs:List Gate):∀ acc:List Stat × List Gate,
+   k < acc.1.length->(elim n gs acc).1.getD k d=acc.1.getD k d:=by
+ induction gs with
+ | nil => intro acc _;rfl
+ | cons g gs ih =>
+   intro acc hk
+   rw [k4,ih (qa n acc g) (by simp [qa];omega)]
+   exact q8 _ _ _ _ (by omega)
+lemma y2 {α:Type} (o:Option α):o.toList.length<=1:=by
+ cases o <;> simp
+lemma q156 (n : ℕ) (gs:List Gate):∀ acc:List Stat × List Gate,
+   (∀ g ∈ acc.2,Ok g)->∀ g ∈ (elim n gs acc).2,Ok g:=by
+ induction gs with
+ | nil => intro acc h;exact h
+ | cons g gs ih =>
+   intro acc h
+   apply ih (qa n acc g)
+   intro g' hg'
+   rcases List.mem_append.1 hg' with h1 | h1
+   . exact h g' h1
+   . exact q151 _ _ _ g' (by simpa using h1)
+lemma q29 (n : ℕ) (gs:List Gate):∀ acc:List Stat × List Gate,
+   (elim n gs acc).2.length<=acc.2.length+gs.length:=by
+ induction gs with
+ | nil => intro acc;simp [elim]
+ | cons g gs ih =>
+   intro acc
+   have h1:=ih (qa n acc g)
+   have h2:(qa n acc g).2.length<=acc.2.length+1:=by
+     simp only [qa,lLA]
+     have:=y2 (qg g.op (n+acc.2.length)
+       (g.inputs.map fun i => acc.1.getD i (Sum.inl false))).1
+     omega
+   rw [k4,lLC];omega
+lemma zt (n k : ℕ) (gs:List Gate):∀ acc:List Stat × List Gate,
+   (∀ g ∈ gs,NOk g)->k < acc.1.length->(∃ c,acc.1.getD k (Sum.inl false)=Sum.inl c) ->
+   (∃ g ∈ gs,k ∈ g.inputs)->(elim n gs acc).2.length+1<=acc.2.length+gs.length:=by
+ induction gs with
+ | nil => intro acc _ _ _ h;obtain ⟨g,hg,_⟩:=h;simp at hg
+ | cons g gs ih =>
+   intro acc hok hk hc hex
+   rw [k4,lLC]
+   by_cases hkg:k ∈ g.inputs
+   . obtain ⟨c,hc⟩:=hc
+     have hnok:=hok g List.mem_cons_self
+     have hnone:(qg g.op (n+acc.2.length)
+         (g.inputs.map fun i => acc.1.getD i (Sum.inl false))).1=none:=by
+       apply jh
+       . exact hnok.1.1
+       . simpa using hnok.1.2
+       . intro h;simpa using hnok.2 h
+       . exact ⟨c,List.mem_map.2 ⟨k,hkg,hc⟩⟩
+     have h2:(qa n acc g).2.length=acc.2.length:=by
+       show (acc.2++(qg g.op (n+acc.2.length)
+         (g.inputs.map fun i => acc.1.getD i (Sum.inl false))).1.toList).length=_
+       rw [hnone];simp
+     have:=q29 n gs (qa n acc g)
+     omega
+   . have hex':∃ g' ∈ gs,k ∈ g'.inputs:=by
+       obtain ⟨g',hg',hk'⟩:=hex
+       rcases List.mem_cons.1 hg' with rfl | h
+       . exact absurd hk' hkg
+       . exact ⟨g',h,hk'⟩
+     have h1:=ih (qa n acc g) (fun g' hg' => hok g' (List.mem_cons_of_mem _ hg'))
+       (by simp [qa];omega)
+       (by
+         obtain ⟨c,hc⟩:=hc
+         refine ⟨c,?_⟩
+         simp only [qa]
+         rw [q8 _ _ _ _ (by omega)];exact hc)
+       hex'
+     have h2:(qa n acc g).2.length<=acc.2.length+1:=by
+       simp only [qa,lLA]
+       have:=y2 (qg g.op (n+acc.2.length)
+         (g.inputs.map fun i => acc.1.getD i (Sum.inl false))).1
+       omega
+     omega
+lemma km {m m' : ℕ} (h:m<=m'):∀ s:Stat,qn m s->qn m' s
+ | Sum.inl _,_ => trivial
+ | Sum.inr _,hj => lt_of_lt_of_le hj h
+lemma jg (w t:List Bool):∀ s:Stat,qn w.length s ->
+   ze (w++t) s=ze w s
+ | Sum.inl _,_ => rfl
+ | Sum.inr _,hj => List.getD_append _ _ _ _ hj
+def Inv (n : ℕ) (y:List Bool) (w:List Bool) (acc:List Stat × List Gate):Prop :=
+ acc.1.length=w.length/\∀ i : ℕ,
+   qn (n+acc.2.length) (acc.1.getD i (Sum.inl false)) /\
+   ze (q3 acc.2 y) (acc.1.getD i (Sum.inl false))=w.getD i false
+lemma j7 (n : ℕ) (y:List Bool) (hy:y.length=n) (gs:List Gate) :
+   ∀ (w:List Bool) (acc:List Stat × List Gate),(∀ g ∈ gs,Ok g)->Inv n y w acc ->
+     Inv n y (q3 gs w) (elim n gs acc):=by
+ induction gs with
+ | nil => intro w acc _ h;exact h
+ | cons g gs ih =>
+   intro w acc hok h
+   apply ih (w++[g.op.eval (g.inputs.map fun i => w.getD i false)]) (qa n acc g)
+     (fun g' hg' => hok g' (List.mem_cons_of_mem _ hg'))
+   obtain ⟨hl,hi⟩:=h
+   set w':=q3 acc.2 y with hw'
+   have lw':w'.length=n+acc.2.length:=by rw [hw',qu,hy]
+   set ins:=g.inputs.map fun i => acc.1.getD i (Sum.inl false) with hins
+   have hgok:=hok g List.mem_cons_self
+   have hs:=kn g.op hgok.1 w' ins (by simpa [hins] using hgok.2)
+     (by
+       intro s hs
+       obtain ⟨a,_,rfl⟩:=List.mem_map.1 hs
+       rw [lw'];exact (hi a).1)
+   rw [lw'] at hs
+   set r:=qg g.op (n+acc.2.length) ins with hr
+   have hvals:ins.map (ze w')=g.inputs.map fun i => w.getD i false:=by
+     rw [hins,lMMp]
+     apply List.map_congr_left
+     intro a _
+     exact (hi a).2
+   have hnew:q3 (acc.2++r.1.toList) y=q3 r.1.toList w':=by
+     rw [zd]
+   obtain ⟨t,ht,_⟩:=y1 r.1.toList w'
+   refine ⟨by simp [qa,hl],?_⟩
+   intro i
+   show qn (n+(acc.2++r.1.toList).length) ((acc.1++[r.2]).getD i (Sum.inl false)) /\
+     ze (q3 (acc.2++r.1.toList) y) ((acc.1++[r.2]).getD i (Sum.inl false))=_
+   rw [hnew,lLA,← nAA]
+   by_cases hil:i=acc.1.length
+   . subst hil
+     rw [z0,hl,z0]
+     exact ⟨hs.1,by rw [hs.2,hvals]⟩
+   . rw [q8 _ _ _ _ hil,q8 _ _ _ _ (by omega)]
+     refine ⟨km (by omega) _ (hi i).1,?_⟩
+     rw [ht,jg _ _ _ (by rw [lw'];exact (hi i).1)]
+     exact (hi i).2
+def qd (n : ℕ) (b:Bool):List Stat :=
+ List.ofFn (fun i:Fin n => Sum.inr (i : ℕ))++[Sum.inl b]
+lemma kp (n : ℕ) (b:Bool) :
+   (qd n b).getD n (Sum.inl false)=Sum.inl b :=
+ z2 _ _ _ _ (by simp)
+lemma q159 (n : ℕ) (b:Bool) (y:Fin n->Bool) :
+   Inv n (List.ofFn y) (List.ofFn y++[b]) (qd n b,[]):=by
+ refine ⟨by simp [qd],?_⟩
+ intro i
+ have l1:(List.ofFn (fun i:Fin n => (Sum.inr (i : ℕ):Stat))).length=n:=by simp
+ have l2:(List.ofFn y).length=n:=by simp
+ by_cases hin:i=n
+ . subst hin
+   simp only [qd]
+   rw [z2 _ _ _ _ l1,z2 _ _ _ _ l2]
+   exact ⟨trivial,rfl⟩
+ . simp only [qd]
+   rw [q8 _ _ _ _ (by omega),q8 _ _ _ _ (by omega)]
+   by_cases hlt:i < n
+   . simp [hlt,qn,ze,q3]
+   . rw [lGD _ _ (by omega),lGD _ _ (by omega)]
+     exact ⟨trivial,rfl⟩
+lemma q134 (n : ℕ) (y:Fin n->Bool) (b:Bool) :
+   List.ofFn (Fin.snoc y b:Fin (n+1)->Bool)=List.ofFn y++[b]:=by
+ rw [List.ofFn_succ']
+ simp
+lemma jr (n : ℕ) (gs:List Gate):∀ L:List (Finset (Fin (n+1))),
+   (∀ g ∈ gs,n ∉ g.inputs)->(∀ j : ℕ,j≠n->Fin.last n ∉ L.getD j ∅) ->
+   ∀ j : ℕ,j≠n->Fin.last n ∉ (zb gs L).getD j ∅:=by
+ induction gs with
+ | nil => intro L _ h;exact h
+ | cons g gs ih =>
+   intro L hno h
+   apply ih (L++[yb L g]) (fun g' hg' => hno g' (List.mem_cons_of_mem _ hg'))
+   intro j hj
+   by_cases hjl:j=L.length
+   . subst hjl
+     rw [z0]
+     intro hmem
+     obtain ⟨a,ha,hia⟩:=(kf L g _).1 hmem
+     exact h a (fun e => hno g List.mem_cons_self (e ▸ ha)) hia
+   . rw [q8 _ _ _ _ hjl];exact h j hj
+lemma q74 (m j : ℕ) (h:j < m) :
+   (qr m).getD j ∅={⟨j,h⟩}:=by
+ simp [qr,h]
+lemma yi (n : ℕ):∀ j : ℕ,j≠n ->
+   Fin.last n ∉ (qr (n+1)).getD j ∅:=by
+ intro j hj
+ by_cases hlt:j < n+1
+ . have e:(qr (n+1)).getD j ∅={⟨j,hlt⟩}:=q74 (n+1) j hlt
+   rw [e,Finset.mem_singleton]
+   intro e'
+   exact hj (by have:=congrArg Fin.val e';simpa using this.symm)
+ . rw [lGD _ _ (by simp [qr];omega)];simp
+lemma q115 (n : ℕ) (f:(Fin (n+1)->Bool)->Bool) (b:Bool) (s : ℕ)
+   (hdep:∃ x:Fin (n+1)->Bool,f (Function.update x (Fin.last n) (!x (Fin.last n)))≠f x)
+   (hnc:∃ y y':Fin n->Bool,f (Fin.snoc y b)≠f (Fin.snoc y' b))
+   (h:HasCircuitSize (n+1) f s) :
+   ∃ s',s'+1<=s/\HasCircuitSize n (fun y:Fin n->Bool => f (Fin.snoc y b)) s':=by
+ obtain ⟨C,ok,hsz,hev⟩:=h
+ have hsz':C.gates.length<=s:=hsz
+ set gs:=C.gates.map vg with hgs
+ have hnok:∀ g ∈ gs,NOk g:=by
+   intro g hg
+   obtain ⟨g0,hg0,rfl⟩:=List.mem_map.1 hg
+   exact q45 g0 (ok g0 hg0)
+ have hevg:∀ x:Fin (n+1)->Bool,(q3 gs (List.ofFn x)).getD C.output false=f x:=by
+   intro x
+   rw [hgs,jd,← hev x];rfl
+ set acc:=elim n gs (qd n b,[]) with hacc
+ have hinv:∀ y:Fin n->Bool,
+     Inv n (List.ofFn y) (q3 gs (List.ofFn (Fin.snoc y b:Fin (n+1)->Bool))) acc:=by
+   intro y
+   rw [q134]
+   exact j7 n _ (by simp) gs _ _ (fun g hg => (hnok g hg).1) (q159 n b y)
+ have hval:∀ y:Fin n->Bool,
+     ze (q3 acc.2 (List.ofFn y)) (acc.1.getD C.output (Sum.inl false))
+       = f (Fin.snoc y b):=by
+   intro y
+   rw [((hinv y).2 C.output).2,hevg]
+ cases hst:acc.1.getD C.output (Sum.inl false) with
+ | inl c =>
+   exfalso
+   obtain ⟨y,y',hne⟩:=hnc
+   apply hne
+   rw [← hval y,← hval y',hst];rfl
+ | inr j =>
+   have hlen:acc.2.length+1<=s:=by
+     by_cases hread:∃ g ∈ gs,n ∈ g.inputs
+     . have:=zt n n gs (qd n b,[]) hnok (by simp [qd])
+         ⟨b,z2 _ _ _ _ (by simp)⟩ hread
+       rw [← hacc] at this
+       have hl:gs.length=C.gates.length:=by simp [hgs]
+       simp only [List.length_nil,zero_add] at this
+       omega
+     . exfalso
+       push Not at hread
+       have hout:C.output≠n:=by
+         intro e
+         rw [e,hacc,wy n n _ gs _ (by simp [qd])] at hst
+         have hb:(qd n b).getD n (Sum.inl false)=Sum.inl b :=
+           z2 _ _ _ _ (by simp)
+         rw [show ((qd n b,([]:List Gate))).1=qd n b from rfl,hb] at hst
+         cases hst
+       obtain ⟨x,hx⟩:=hdep
+       apply hx
+       have hns:=jr n gs (qr (n+1)) hread (yi n) C.output hout
+       have hag:=(k6 (Function.update x (Fin.last n) (!x (Fin.last n))) x gs _ _ _
+         (j4 _ _)).2.2 C.output (by
+           intro k hk
+           have:k≠Fin.last n:=fun e => hns (e ▸ hk)
+           simp [fUN this])
+       rw [← hevg,← hevg]
+       exact hag
+   refine ⟨acc.2.length,hlen,⟨acc.2,j⟩,q156 n gs _ (by simp),le_refl _,?_⟩
+   intro y
+   have:=hval y
+   rw [hst] at this
+   exact this
+lemma q79 (op:GateOp) (m : ℕ) (ins:List Stat)
+   (hop:op=GateOp.and\/op=GateOp.or\/op=GateOp.not) (hlen:ins.length<=2)
+   (hnot:op=GateOp.not->ins.length<=1) (b:Bool)
+   (hand:op=GateOp.and->b=false) (hor:op=GateOp.or->b=true)
+   (hc:Sum.inl b ∈ ins):∃ c,(qg op m ins).2=Sum.inl c:=by
+ rcases hop with rfl | rfl | rfl
+ . have:=hand rfl
+   subst this
+   rcases ins with _ | ⟨a,_ | ⟨d,_ | ⟨e,l⟩⟩⟩ <;> (try cases a) <;> (try cases d) <;>
+     simp_all [qg,ko]
+ . have:=hor rfl
+   subst this
+   rcases ins with _ | ⟨a,_ | ⟨d,_ | ⟨e,l⟩⟩⟩ <;> (try cases a) <;> (try cases d) <;>
+     simp_all [qg,ji]
+ . have:=hnot rfl
+   rcases ins with _ | ⟨a,_ | ⟨d,l⟩⟩ <;> (try cases a) <;> simp_all [qg,wr]
+lemma vs (n : ℕ) (acc:List Stat × List Gate) (g:Gate) (hg:NOk g) (k : ℕ)
+   (hk:k ∈ g.inputs) (c:Bool) (hc:acc.1.getD k (Sum.inl false)=Sum.inl c) :
+   (qa n acc g).2.length=acc.2.length:=by
+ have hnone:(qg g.op (n+acc.2.length)
+     (g.inputs.map fun i => acc.1.getD i (Sum.inl false))).1=none:=by
+   apply jh
+   . exact hg.1.1
+   . simpa using hg.1.2
+   . intro h;simpa using hg.2 h
+   . exact ⟨c,List.mem_map.2 ⟨k,hk,hc⟩⟩
+ show (acc.2++(qg g.op (n+acc.2.length)
+   (g.inputs.map fun i => acc.1.getD i (Sum.inl false))).1.toList).length=_
+ rw [hnone];simp
+def wl (g:Gate):Bool :=
+ match g.op with
+ | GateOp.or => true
+ | _ => false
+lemma q90 (n : ℕ) (acc:List Stat × List Gate) (g:Gate) (hg:NOk g) (k : ℕ)
+   (hk:k ∈ g.inputs) (hc:acc.1.getD k (Sum.inl false)=Sum.inl (wl g)) :
+   ∃ c,(qa n acc g).1.getD acc.1.length (Sum.inl false)=Sum.inl c:=by
+ have e:(qa n acc g).1.getD acc.1.length (Sum.inl false)
+     = (qg g.op (n+acc.2.length)
+       (g.inputs.map fun i => acc.1.getD i (Sum.inl false))).2:=z0 _ _ _
+ rw [e]
+ apply q79 _ _ _ hg.1.1 (by simpa using hg.1.2) (fun h => by simpa using hg.2 h)
+   (wl g)
+ . intro h;simp [wl,h]
+ . intro h;simp [wl,h]
+ . exact List.mem_map.2 ⟨k,hk,hc⟩
+lemma q53 {n : ℕ} (pre post:List Gate) (L:List (Finset (Fin n))) :
+   zb (pre++post) L=zb post (zb pre L):=by
+ simp [zb,List.foldl_append]
+lemma q54 {n : ℕ} (gs:List Gate):∀ L:List (Finset (Fin n)),
+   (zb gs L).length=L.length+gs.length:=by
+ induction gs with
+ | nil => intro L;rfl
+ | cons g gs ih =>
+   intro L
+   have h:zb (g::gs) L=zb gs (L++[yb L g]):=rfl
+   rw [h,ih]
+   simp only [lLA,lLC,List.length_nil]
+   omega
+lemma q124 (n : ℕ) (D : ℕ->Prop) (gs:List Gate) :
+   ∀ L:List (Finset (Fin (n+1))),
+   (∀ g ∈ gs,∀ a ∈ g.inputs,¬ D a)->(∀ j : ℕ,¬ D j->Fin.last n ∉ L.getD j ∅) ->
+   ∀ j : ℕ,¬ D j->Fin.last n ∉ (zb gs L).getD j ∅:=by
+ induction gs with
+ | nil => intro L _ h;exact h
+ | cons g gs ih =>
+   intro L hno h
+   apply ih (L++[yb L g]) (fun g' hg' => hno g' (List.mem_cons_of_mem _ hg'))
+   intro j hj
+   by_cases hjl:j=L.length
+   . subst hjl
+     rw [z0]
+     intro hmem
+     obtain ⟨a,ha,hia⟩:=(kf L g _).1 hmem
+     exact h a (hno g List.mem_cons_self a ha) hia
+   . rw [q8 _ _ _ _ hjl];exact h j hj
+lemma q173 (n : ℕ) (gs:List Gate) (hnok:∀ g ∈ gs,NOk g) (o : ℕ)
+   (hdep:Fin.last n ∈ (zb gs (qr (n+1))).getD o ∅)
+   (hout:∀ b c,(elim n gs (qd n b,[])).1.getD o (Sum.inl false)≠Sum.inl c) :
+   ∃ b,(elim n gs (qd n b,[])).2.length+2<=gs.length:=by
+ have hon:o≠n:=by
+   intro e
+   apply hout false false
+   rw [e,wy n n _ gs _ (by simp [qd])]
+   exact kp n false
+ by_cases hread:∃ g ∈ gs,n ∈ g.inputs
+ swap
+ . exfalso
+   push Not at hread
+   exact jr n gs (qr (n+1)) hread (yi n) o hon hdep
+ obtain ⟨g,hg,hng⟩:=hread
+ obtain ⟨pre,post,rfl⟩:=List.append_of_mem hg
+ have hgn:NOk g:=hnok g hg
+ have hpren:∀ g' ∈ pre,NOk g':=fun g' h => hnok g' (List.mem_append_left _ h)
+ have hpostn:∀ g' ∈ post,NOk g' :=
+   fun g' h => hnok g' (List.mem_append_right _ (List.mem_cons_of_mem _ h))
+ have hsplit:∀ b,elim n (pre++g::post) (qd n b,[])
+     = elim n post (qa n (elim n pre (qd n b,[])) g) :=
+   fun b => by rw [jz,k4]
+ have hAn:∀ b,(elim n pre (qd n b,[])).1.getD n (Sum.inl false)=Sum.inl b:=by
+   intro b
+   rw [wy n n _ pre _ (by simp [qd])]
+   exact kp n b
+ have hAl:∀ b,(elim n pre (qd n b,[])).1.length=n+1+pre.length:=by
+   intro b
+   rw [q50]
+   simp [qd]
+ have hA2:∀ b,(elim n pre (qd n b,[])).2.length<=0+pre.length :=
+   fun b => q29 n pre (qd n b,[])
+ have hB2:=fun b => vs n (elim n pre (qd n b,[])) g hgn n hng b (hAn b)
+ have hBl:∀ b,(qa n (elim n pre (qd n b,[])) g).1.length
+     = n+1+pre.length+1:=by
+   intro b
+   simp [qa,hAl b]
+ have hBn:∀ b,(qa n (elim n pre (qd n b,[])) g).1.getD n (Sum.inl false)
+     = Sum.inl b:=by
+   intro b
+   show ((elim n pre (qd n b,[])).1++[_]).getD n _=_
+   rw [q8 _ _ _ _ (by rw [hAl b];omega)]
+   exact hAn b
+ have hF:=fun b => q29 n post (qa n (elim n pre (qd n b,[])) g)
+ have hlen:(pre++g::post).length=pre.length+post.length+1:=by
+   simp only [lLA,lLC];omega
+ by_cases h1:∃ g' ∈ pre,n ∈ g'.inputs
+ . refine ⟨false,?_⟩
+   have a1:(elim n pre (qd n false,[])).2.length+1<=0+pre.length :=
+     zt n n pre (qd n false,[]) hpren (by simp [qd])
+       ⟨false,kp n false⟩ h1
+   have:=hF false
+   have:=hB2 false
+   rw [hsplit,hlen]
+   omega
+ by_cases h2:∃ g' ∈ post,n ∈ g'.inputs
+ . refine ⟨false,?_⟩
+   have a1:=zt n n post (qa n (elim n pre (qd n false,[])) g) hpostn
+     (by rw [hBl];omega) ⟨false,hBn false⟩ h2
+   have:=hA2 false
+   have:=hB2 false
+   rw [hsplit,hlen]
+   omega
+ obtain ⟨c,hc⟩:=q90 n (elim n pre (qd n (wl g),[])) g hgn n hng
+   (hAn (wl g))
+ rw [hAl (wl g)] at hc
+ refine ⟨wl g,?_⟩
+ by_cases h3:∃ g' ∈ post,(n+1+pre.length) ∈ g'.inputs
+ . have a1:=zt n (n+1+pre.length) post
+     (qa n (elim n pre (qd n (wl g),[])) g) hpostn
+     (by rw [hBl];omega) ⟨c,hc⟩ h3
+   have:=hA2 (wl g)
+   have:=hB2 (wl g)
+   rw [hsplit,hlen]
+   omega
+ . exfalso
+   have hom:o≠n+1+pre.length:=by
+     intro e
+     apply hout (wl g) c
+     rw [hsplit,e,wy n _ _ post _ (by rw [hBl];omega)]
+     exact hc
+   push Not at h1 h2 h3
+   have hs:zb (pre++g::post) (qr (n+1))
+       = zb post (zb pre (qr (n+1))
+         ++ [yb (zb pre (qr (n+1))) g]):=by
+     rw [q53];rfl
+   rw [hs] at hdep
+   have hL:=jr n pre (qr (n+1)) h1 (yi n)
+   have hLl:(zb pre (qr (n+1))).length=n+1+pre.length:=by
+     rw [q54]
+     simp [qr]
+   refine q124 n (fun j => j=n\/j=n+1+pre.length) post _ ?_ ?_ o
+     (by simp [hon,hom]) hdep
+   . intro g' hg' a ha hD
+     rcases hD with rfl | rfl
+     . exact h2 g' hg' ha
+     . exact h3 g' hg' ha
+   . intro j hj
+     have hj':j≠n/\j≠n+1+pre.length:=by
+       constructor
+       . exact fun e => hj (Or.inl e)
+       . exact fun e => hj (Or.inr e)
+     rw [q8 _ _ _ _ (by rw [hLl];exact hj'.2)]
+     exact hL j hj'.1
+lemma q114 (n : ℕ) (f:(Fin (n+1)->Bool)->Bool) (s : ℕ)
+   (hdep:∃ x:Fin (n+1)->Bool,f (Function.update x (Fin.last n) (!x (Fin.last n)))≠f x)
+   (hnc:∀ b:Bool,∃ y y':Fin n->Bool,f (Fin.snoc y b)≠f (Fin.snoc y' b))
+   (h:HasCircuitSize (n+1) f s) :
+   ∃ (b:Bool) (s' : ℕ),s'+2<=s /\
+     HasCircuitSize n (fun y:Fin n->Bool => f (Fin.snoc y b)) s':=by
+ obtain ⟨C,ok,hsz,hev⟩:=h
+ have hsz':C.gates.length<=s:=hsz
+ set gs:=C.gates.map vg with hgs
+ have hl:gs.length=C.gates.length:=by simp [hgs]
+ have hnok:∀ g ∈ gs,NOk g:=by
+   intro g hg
+   obtain ⟨g0,hg0,rfl⟩:=List.mem_map.1 hg
+   exact q45 g0 (ok g0 hg0)
+ have hevg:∀ x:Fin (n+1)->Bool,(q3 gs (List.ofFn x)).getD C.output false=f x:=by
+   intro x
+   rw [hgs,jd,← hev x];rfl
+ have hinv:∀ (b:Bool) (y:Fin n->Bool),
+     Inv n (List.ofFn y) (q3 gs (List.ofFn (Fin.snoc y b:Fin (n+1)->Bool)))
+       (elim n gs (qd n b,[])):=by
+   intro b y
+   rw [q134]
+   exact j7 n _ (by simp) gs _ _ (fun g hg => (hnok g hg).1) (q159 n b y)
+ have hval:∀ (b:Bool) (y:Fin n->Bool),
+     ze (q3 (elim n gs (qd n b,[])).2 (List.ofFn y))
+       ((elim n gs (qd n b,[])).1.getD C.output (Sum.inl false))=f (Fin.snoc y b):=by
+   intro b y
+   rw [((hinv b y).2 C.output).2,hevg]
+ have hout:∀ b c,
+     (elim n gs (qd n b,[])).1.getD C.output (Sum.inl false)≠Sum.inl c:=by
+   intro b c hst
+   obtain ⟨y,y',hne⟩:=hnc b
+   apply hne
+   rw [← hval b y,← hval b y',hst];rfl
+ have hsupp:Fin.last n ∈ (zb gs (qr (n+1))).getD C.output ∅:=by
+   by_contra hns
+   obtain ⟨x,hx⟩:=hdep
+   apply hx
+   have hag:=(k6 (Function.update x (Fin.last n) (!x (Fin.last n))) x gs _ _ _
+     (j4 _ _)).2.2 C.output (by
+       intro k hk
+       have:k≠Fin.last n:=fun e => hns (e ▸ hk)
+       simp [fUN this])
+   rw [← hevg,← hevg]
+   exact hag
+ obtain ⟨b,hb⟩:=q173 n gs hnok C.output hsupp hout
+ cases hst:(elim n gs (qd n b,[])).1.getD C.output (Sum.inl false) with
+ | inl c => exact absurd hst (hout b c)
+ | inr j =>
+   refine ⟨b,(elim n gs (qd n b,[])).2.length,by omega,
+     ⟨(elim n gs (qd n b,[])).2,j⟩,q156 n gs _ (by simp),le_refl _,?_⟩
+   intro y
+   have:=hval b y
+   rw [hst] at this
+   exact this
+def wmap (n m : ℕ) (π:Fin n->Fin m) (w : ℕ) : ℕ :=
+ if h:w < n then (π ⟨w,h⟩ : ℕ) else w - n+m
+def jt (n m : ℕ) (π:Fin n->Fin m) (g:Gate):Gate :=
+ ⟨g.op,g.inputs.map (wmap n m π)⟩
+def q174 (n m : ℕ) (π:Fin n->Fin m) (C:Circuit):Circuit :=
+ ⟨C.gates.map (jt n m π),wmap n m π C.output⟩
+def step (w:List Bool) (g:Gate):List Bool :=
+ w++[g.op.eval (g.inputs.map fun i => w.getD i false)]
+def Rel (n m : ℕ) (π:Fin n->Fin m) (W W':List Bool):Prop :=
+ n<=W.length/\W'.length+n=W.length+m /\
+   ∀ w : ℕ,W'.getD (wmap n m π w) false=W.getD w false
+lemma q182 (n m : ℕ) (π:Fin n->Fin m) (W W':List Bool) (g:Gate)
+   (h:Rel n m π W W'):Rel n m π (step W g) (step W' (jt n m π g)):=by
+ obtain ⟨h1,h2,h3⟩:=h
+ have hv:(jt n m π g).op.eval
+     ((jt n m π g).inputs.map fun i => W'.getD i false)
+     = g.op.eval (g.inputs.map fun i => W.getD i false):=by
+   simp only [jt,lMMp]
+   congr 1
+   apply List.map_congr_left
+   intro a _
+   exact h3 a
+ refine ⟨by simp [step];omega,by simp [step];omega,?_⟩
+ intro w
+ simp only [step,hv]
+ rcases Nat.lt_trichotomy w W.length with hw | hw | hw
+ . have hlt:wmap n m π w < W'.length:=by
+     unfold wmap
+     split
+     . have:=(π ⟨w,by assumption⟩).2;omega
+     . omega
+   rw [List.getD_append _ _ _ _ hlt,List.getD_append _ _ _ _ hw]
+   exact h3 w
+ . have he:wmap n m π w=W'.length:=by
+     unfold wmap
+     split
+     . omega
+     . omega
+   rw [he,hw,z0,z0]
+ . have hge:W'.length+1<=wmap n m π w:=by
+     unfold wmap
+     split
+     . omega
+     . omega
+   rw [lGD _ _ (by simp;omega),lGD _ _ (by simp;omega)]
+lemma q184 (n m : ℕ) (π:Fin n->Fin m) (gs:List Gate) :
+   ∀ W W':List Bool,Rel n m π W W' ->
+     Rel n m π (gs.foldl step W) ((gs.map (jt n m π)).foldl step W'):=by
+ induction gs with
+ | nil => intro W W' h;exact h
+ | cons g gs ih =>
+   intro W W' h
+   exact ih _ _ (q182 n m π W W' g h)
+lemma q183 (n m : ℕ) (π:Fin n->Fin m) (x:Fin m->Bool) :
+   Rel n m π (List.ofFn (x ∘ π)) (List.ofFn x):=by
+ refine ⟨by simp,by simp;omega,?_⟩
+ intro w
+ unfold wmap
+ split
+ . rename_i hw
+   rw [List.getD_eq_getElem _ _ (by simp),List.getD_eq_getElem _ _ (by simpa using hw)]
+   simp
+ . rename_i hw
+   rw [lGD _ _ (by simp),lGD _ _ (by simp;omega)]
+lemma yn {n m : ℕ} (π:Fin n->Fin m) (h:(Fin n->Bool)->Bool) (s : ℕ)
+   (hc:HasCircuitSize n h s):HasCircuitSize m (fun x => h (x ∘ π)) s:=by
+ obtain ⟨C,ok,hsz,hev⟩:=hc
+ refine ⟨q174 n m π C,?_,?_,?_⟩
+ . intro g hg
+   obtain ⟨g0,hg0,rfl⟩:=List.mem_map.1 hg
+   exact ⟨(ok g0 hg0).1,by simpa [jt] using (ok g0 hg0).2⟩
+ . simpa [q174,Circuit.size] using hsz
+ . intro x
+   show _=h (x ∘ π)
+   rw [← hev (x ∘ π)]
+   have:=(q184 n m π C.gates _ _ (q183 n m π x)).2.2 C.output
+   exact this
+lemma ks (n : ℕ) (p:Fin (n+1)) (x:Fin (n+1)->Bool) (b:Bool) :
+   (Fin.snoc (fun j:Fin n => x (Equiv.swap p (Fin.last n) j.castSucc)) b :
+       Fin (n+1)->Bool) ∘ (Equiv.swap p (Fin.last n))
+     = Function.update x p b:=by
+ funext j
+ simp only [Function.comp_apply]
+ by_cases hj:j=p
+ . subst hj
+   rw [Equiv.swap_apply_left,Fin.snoc_last,fUS]
+ . have hl:Equiv.swap p (Fin.last n) j≠Fin.last n:=by
+     intro e
+     apply hj
+     have:=congrArg (Equiv.swap p (Fin.last n)) e
+     rwa [Equiv.swap_apply_self,Equiv.swap_apply_right] at this
+   obtain ⟨t,ht⟩:=Fin.exists_castSucc_eq.2 hl
+   rw [← ht,Fin.snoc_castSucc,ht,Equiv.swap_apply_self,fUN hj]
+lemma q70 (n : ℕ) (f:(Fin (n+1)->Bool)->Bool) (p:Fin (n+1)) (b:Bool) (s : ℕ)
+   (hdep:∃ x:Fin (n+1)->Bool,f (Function.update x p (!x p))≠f x)
+   (hnc:∃ x y:Fin (n+1)->Bool,
+     f (Function.update x p b)≠f (Function.update y p b))
+   (h:HasCircuitSize (n+1) f s) :
+   ∃ s' : ℕ,s'+1<=s /\
+     HasCircuitSize (n+1) (fun x => f (Function.update x p b)) s':=by
+ set σ:Equiv.Perm (Fin (n+1)):=Equiv.swap p (Fin.last n) with hσ
+ have hg:HasCircuitSize (n+1) (fun x => f (x ∘ σ)) s:=yn (⇑σ) f s h
+ have hss:∀ x:Fin (n+1)->Bool,(x ∘ σ) ∘ σ=x:=by
+   intro x;funext j;simp [hσ,Equiv.swap_apply_self]
+ have hsl : σ.symm (Fin.last n)=p:=by
+   rw [hσ,Equiv.symm_swap,Equiv.swap_apply_right]
+ have hdep':∃ x:Fin (n+1)->Bool,
+     (fun x => f (x ∘ σ)) (Function.update x (Fin.last n) (!x (Fin.last n)))
+       ≠ (fun x => f (x ∘ σ)) x:=by
+   obtain ⟨x0,hx0⟩:=hdep
+   refine ⟨x0 ∘ σ,?_⟩
+   simp only
+   rw [Function.update_comp_equiv,hsl,hss]
+   have:(x0 ∘ ⇑σ) (Fin.last n)=x0 p:=by simp [hσ,Equiv.swap_apply_right]
+   rw [this];exact hx0
+ have hnc':∃ y y':Fin n->Bool,
+     (fun x => f (x ∘ σ)) (Fin.snoc y b)≠(fun x => f (x ∘ σ)) (Fin.snoc y' b):=by
+   obtain ⟨x,y,hxy⟩:=hnc
+   refine ⟨fun j => x (σ j.castSucc),fun j => y (σ j.castSucc),?_⟩
+   simp only
+   rw [ks,ks]
+   exact hxy
+ obtain ⟨s',hs,h'⟩:=q115 n _ b s hdep' hnc' hg
+ refine ⟨s',hs,?_⟩
+ have h'':=yn (fun j:Fin n => σ j.castSucc) _ s' h'
+ have e:(fun x:Fin (n+1)->Bool =>
+     (fun y:Fin n->Bool => (fun x => f (x ∘ σ)) (Fin.snoc y b))
+       (x ∘ fun j:Fin n => σ j.castSucc))
+     = fun x => f (Function.update x p b):=by
+   funext x
+   simp only
+   exact congrArg f (ks n p x b)
+ rw [e] at h''
+ exact h''
+lemma q141 (n : ℕ) (f:(Fin (n+1)->Bool)->Bool) (p:Fin (n+1)) (s : ℕ)
+   (hdep:∃ x:Fin (n+1)->Bool,f (Function.update x p (!x p))≠f x)
+   (hnc:∀ b:Bool,∃ x y:Fin (n+1)->Bool,
+     f (Function.update x p b)≠f (Function.update y p b))
+   (h:HasCircuitSize (n+1) f s) :
+   ∃ (b:Bool) (s' : ℕ),s'+2<=s /\
+     HasCircuitSize (n+1) (fun x => f (Function.update x p b)) s':=by
+ set σ:Equiv.Perm (Fin (n+1)):=Equiv.swap p (Fin.last n) with hσ
+ have hg:HasCircuitSize (n+1) (fun x => f (x ∘ σ)) s:=yn (⇑σ) f s h
+ have hss:∀ x:Fin (n+1)->Bool,(x ∘ σ) ∘ σ=x:=by
+   intro x;funext j;simp [hσ,Equiv.swap_apply_self]
+ have hsl : σ.symm (Fin.last n)=p:=by
+   rw [hσ,Equiv.symm_swap,Equiv.swap_apply_right]
+ have hdep':∃ x:Fin (n+1)->Bool,
+     (fun x => f (x ∘ σ)) (Function.update x (Fin.last n) (!x (Fin.last n)))
+       ≠ (fun x => f (x ∘ σ)) x:=by
+   obtain ⟨x0,hx0⟩:=hdep
+   refine ⟨x0 ∘ σ,?_⟩
+   simp only
+   rw [Function.update_comp_equiv,hsl,hss]
+   have:(x0 ∘ ⇑σ) (Fin.last n)=x0 p:=by simp [hσ,Equiv.swap_apply_right]
+   rw [this];exact hx0
+ have hnc':∀ b:Bool,∃ y y':Fin n->Bool,
+     (fun x => f (x ∘ σ)) (Fin.snoc y b)≠(fun x => f (x ∘ σ)) (Fin.snoc y' b):=by
+   intro b
+   obtain ⟨x,y,hxy⟩:=hnc b
+   refine ⟨fun j => x (σ j.castSucc),fun j => y (σ j.castSucc),?_⟩
+   simp only
+   rw [ks,ks]
+   exact hxy
+ obtain ⟨b,s',hs,h'⟩:=q114 n _ s hdep' hnc' hg
+ refine ⟨b,s',hs,?_⟩
+ have h'':=yn (fun j:Fin n => σ j.castSucc) _ s' h'
+ have e:(fun x:Fin (n+1)->Bool =>
+     (fun y:Fin n->Bool => (fun x => f (x ∘ σ)) (Fin.snoc y b))
+       (x ∘ fun j:Fin n => σ j.castSucc))
+     = fun x => f (Function.update x p b):=by
+   funext x
+   simp only
+   exact congrArg f (ks n p x b)
+ rw [e] at h''
+ exact h''
+
+end AtlasEight.Restrict
+
+namespace AtlasRestrictionCertificates
+
+open PEqualNP.CircuitLowerBounds PEqualNP.MetaComplexity
+
+def table (mask : Nat) (input : Fin 7 → Bool) : Bool :=
+  mask.testBit (tableIndex input)
+
+def assignment (row : Nat) (index : Fin 7) : Bool := row.testBit index.val
+
+def cofactor (mask : Nat) (index : Fin 7) (bit : Bool) (input : Fin 7 → Bool) : Bool :=
+  table mask (Function.update input index bit)
+
+abbrev Lower (mask bound : Nat) : Prop :=
+  ∀ size, HasCircuitSize 7 (table mask) size → bound ≤ size
+
+abbrev ChangesAt (mask : Nat) (index : Fin 7) (row : Nat) : Prop :=
+  cofactor mask index (!(assignment row index)) (assignment row) ≠ table mask (assignment row)
+
+abbrev DiffersAt (mask rowA rowB : Nat) : Prop :=
+  table mask (assignment rowA) ≠ table mask (assignment rowB)
+
+private theorem indexZero : tableIndex (fun _ : Fin 7 => false) = 0 := by decide +kernel
+
+private theorem indexOne : tableIndex (fun _ : Fin 7 => true) = 127 := by decide +kernel
+
+theorem terminal {mask : Nat} (atZero : mask.testBit 0 = true) (atOne : mask.testBit 127 = false) :
+    Lower mask 1 := by
+  intro size fits
+  obtain ⟨circuit, fan, bounded, computes⟩ := fits
+  obtain ⟨gate, member, _⟩ := AtlasAntitone.exists_not_of_constant_drop circuit fan computes
+    (by simpa only [table, indexZero] using atZero) (by simpa only [table, indexOne] using atOne)
+  have nonempty : 0 < circuit.gates.length := List.length_pos_of_ne_nil (List.ne_nil_of_mem member)
+  exact Nat.le_trans nonempty bounded
+
+private theorem cofactorVaries {mask child : Nat} {index : Fin 7} {bit : Bool}
+    (same : ∀ input, cofactor mask index bit input = table child input)
+    {rowA rowB : Nat} (different : DiffersAt child rowA rowB) :
+    ∃ a b, cofactor mask index bit a ≠ cofactor mask index bit b :=
+  ⟨assignment rowA, assignment rowB, by simpa only [same] using different⟩
+
+theorem single {mask child bound : Nat} (index : Fin 7) (bit : Bool)
+    (essentialRow rowA rowB : Nat)
+    (changes : ChangesAt mask index essentialRow) (different : DiffersAt child rowA rowB)
+    (same : ∀ input, cofactor mask index bit input = table child input)
+    (childLower : Lower child bound) : Lower mask (bound + 1) := by
+  intro size fits
+  obtain ⟨size', saves, circuit⟩ := AtlasEight.Restrict.q70 6 (table mask) index bit size
+    ⟨assignment essentialRow, changes⟩ (cofactorVaries same different) fits
+  change HasCircuitSize 7 (cofactor mask index bit) size' at circuit
+  rw [funext same] at circuit
+  exact Nat.le_trans (Nat.add_le_add_right (childLower size' circuit) 1) saves
+
+theorem both {mask childFalse childTrue boundFalse boundTrue : Nat} (index : Fin 7)
+    (essentialRow rowFalseA rowFalseB rowTrueA rowTrueB : Nat)
+    (changes : ChangesAt mask index essentialRow)
+    (differentFalse : DiffersAt childFalse rowFalseA rowFalseB)
+    (differentTrue : DiffersAt childTrue rowTrueA rowTrueB)
+    (sameFalse : ∀ input, cofactor mask index false input = table childFalse input)
+    (sameTrue : ∀ input, cofactor mask index true input = table childTrue input)
+    (lowerFalse : Lower childFalse boundFalse) (lowerTrue : Lower childTrue boundTrue) :
+    Lower mask (min boundFalse boundTrue + 2) := by
+  intro size fits
+  have varies (bit : Bool) : ∃ a b, cofactor mask index bit a ≠ cofactor mask index bit b := by
+    cases bit
+    · exact cofactorVaries sameFalse differentFalse
+    · exact cofactorVaries sameTrue differentTrue
+  obtain ⟨bit, size', saves, circuit⟩ := AtlasEight.Restrict.q141 6 (table mask) index size
+    ⟨assignment essentialRow, changes⟩ varies fits
+  change HasCircuitSize 7 (cofactor mask index bit) size' at circuit
+  have childBound : min boundFalse boundTrue ≤ size' := by
+    cases bit
+    · rw [funext sameFalse] at circuit
+      exact Nat.le_trans (Nat.min_le_left _ _) (lowerFalse size' circuit)
+    · rw [funext sameTrue] at circuit
+      exact Nat.le_trans (Nat.min_le_right _ _) (lowerTrue size' circuit)
+  exact Nat.le_trans (Nat.add_le_add_right childBound 2) saves
+
+end AtlasRestrictionCertificates
+
+-- Checked certificate adapted from PEqualNP.Outside.L_meta_12118, Git blob 15b045223663748e10ae29d14955761d9ad60980.
+namespace AtlasThresholdFourKnown.Known
+
+def zeroGate (k : Fin 4) (a b : Bool) : Bool :=
+  match k.val with
+  | 0 => a && b
+  | 1 => a || b
+  | 2 => a && !b
+  | _ => !a && b
+
+theorem zeroGate_canalizes :
+    ∀ k : Fin 4,
+      (∃ b c : Bool, ∀ a : Bool, zeroGate k a b = c) ∧
+      (∃ a c : Bool, ∀ b : Bool, zeroGate k a b = c) := by
+  decide
+
+def singleInput {n : Nat} (i : Fin n) : Fin n → Bool :=
+  fun j => decide (j = i)
+
+def pairInput {n : Nat} (i j : Fin n) : Fin n → Bool :=
+  fun k => decide (k = i ∨ k = j)
+
+section Generic
+variable {α : Type} {β : Type}
+
+def UC (G : Fin 4 → α → α → α) (A : Fin 4 → Prop) : ℕ → (α → Prop) → α → Prop
+  | 0, S, f => S f
+  | t + 1, S, f => UC G A t S f ∨
+      ∃ k a b, A k ∧ S a ∧ S b ∧ UC G A t (fun w => w = G k a b ∨ S w) f
+
+theorem UC_monoS (G : Fin 4 → α → α → α) (A : Fin 4 → Prop) :
+    ∀ (t : ℕ) (S S' : α → Prop) (f : α), (∀ w, S w → S' w) → UC G A t S f → UC G A t S' f
+  | 0, _, _, f, h, hu => h f hu
+  | t + 1, S, S', f, h, hu => by
+    rcases hu with hu | ⟨k, a, b, hk, ha, hb, hu⟩
+    · exact Or.inl (UC_monoS G A t S S' f h hu)
+    · exact Or.inr ⟨k, a, b, hk, h a ha, h b hb,
+        UC_monoS G A t _ _ f (fun w hw => hw.imp id (h w)) hu⟩
+
+theorem UC_le {G : Fin 4 → α → α → α} {A : Fin 4 → Prop} {t t' : ℕ} {S : α → Prop} {f : α}
+    (h : t ≤ t') (hu : UC G A t S f) : UC G A t' S f := by
+  induction h with
+  | refl => exact hu
+  | step _ ih => exact Or.inl ih
+
+theorem UC_gate {G : Fin 4 → α → α → α} {A : Fin 4 → Prop} {t : ℕ} {S : α → Prop} {f : α}
+    (k : Fin 4) (a b : α) (hk : A k) (ha : S a) (hb : S b)
+    (hu : UC G A t (fun w => w = G k a b ∨ S w) f) : UC G A (t + 1) S f :=
+  Or.inr ⟨k, a, b, hk, ha, hb, hu⟩
+
+theorem UC_map {G : Fin 4 → α → α → α} {G' : Fin 4 → β → β → β} {A : Fin 4 → Prop} (e : α → β)
+    (he : ∀ k a b, e (G k a b) = G' k (e a) (e b)) :
+    ∀ (t : ℕ) (S : α → Prop) (S' : β → Prop) (f : α), (∀ w, S w → S' (e w)) →
+      UC G A t S f → UC G' A t S' (e f)
+  | 0, _, _, f, h, hu => h f hu
+  | t + 1, S, S', f, h, hu => by
+    rcases hu with hu | ⟨k, a, b, hk, ha, hb, hu⟩
+    · exact Or.inl (UC_map e he t S S' f h hu)
+    · refine Or.inr ⟨k, e a, e b, hk, h a ha, h b hb, UC_map e he t _ _ f ?_ hu⟩
+      intro w hw
+      rcases hw with rfl | hw
+      · exact Or.inl (he k a b)
+      · exact Or.inr (h w hw)
+
+def TR (G : Fin 4 → α → α → α) (C : Fin 4 → α → α → Prop) (ys : List α) (t : ℕ)
+    (ws : List α) : Prop :=
+  ∀ P : ℕ → List α → Prop, P 0 ys →
+    (∀ s xs zs, List.Perm xs zs → P s xs → P s zs) →
+    (∀ s a b r (k : Fin 4) (u : ℕ), C k a b →
+      P s (List.replicate (u + 1) (G k a b) ++ r) → P (s + 1) (a :: b :: r)) →
+    P t ws
+
+section Run
+variable {G : Fin 4 → α → α → α} {C : Fin 4 → α → α → Prop} {ys : List α}
+
+theorem TR.done : TR G C ys 0 ys := fun _ d _ _ => d
+
+theorem TR.perm {s : ℕ} {xs zs : List α} (p : List.Perm xs zs) (h : TR G C ys s xs) :
+    TR G C ys s zs := fun P d q st => q s xs zs p (h P d q st)
+
+theorem TR.step {s : ℕ} {a b : α} {r : List α} (k : Fin 4) (u : ℕ) (hc : C k a b)
+    (h : TR G C ys s (List.replicate (u + 1) (G k a b) ++ r)) :
+    TR G C ys (s + 1) (a :: b :: r) := fun P d q st => st s a b r k u hc (h P d q st)
+
+theorem TR.ind {P : ℕ → List α → Prop} {t : ℕ} {ws : List α} (h : TR G C ys t ws)
+    (d : P 0 ys)
+    (p : ∀ s xs zs, List.Perm xs zs → TR G C ys s xs → P s xs → P s zs)
+    (st : ∀ s a b r (k : Fin 4) (u : ℕ), C k a b →
+      TR G C ys s (List.replicate (u + 1) (G k a b) ++ r) →
+      P s (List.replicate (u + 1) (G k a b) ++ r) → P (s + 1) (a :: b :: r)) : P t ws :=
+  (h (fun s xs => TR G C ys s xs ∧ P s xs) ⟨TR.done, d⟩
+    (fun s xs zs hp hx => ⟨TR.perm hp hx.1, p s xs zs hp hx.1 hx.2⟩)
+    (fun s a b r k u hc hx => ⟨TR.step k u hc hx.1, st s a b r k u hc hx.1 hx.2⟩)).2
+
+theorem TR.inv {t : ℕ} {ws : List α} (h : TR G C ys t ws) :
+    (t = 0 → List.Perm ws ys) ∧
+    (∀ s, t = s + 1 → ∃ (k : Fin 4) (u : ℕ) (a b : α) (r : List α), C k a b ∧
+      List.Perm ws (a :: b :: r) ∧ TR G C ys s (List.replicate (u + 1) (G k a b) ++ r)) := by
+  refine TR.ind (P := fun t ws => (t = 0 → List.Perm ws ys) ∧
+    (∀ s, t = s + 1 → ∃ (k : Fin 4) (u : ℕ) (a b : α) (r : List α), C k a b ∧
+      List.Perm ws (a :: b :: r) ∧ TR G C ys s (List.replicate (u + 1) (G k a b) ++ r))) h
+    ⟨fun _ => List.Perm.refl _, fun s hs => by omega⟩ ?_ ?_
+  · intro s xs zs hp _ ih
+    refine ⟨fun h0 => hp.symm.trans (ih.1 h0), fun s' hs => ?_⟩
+    obtain ⟨k, u, a, b, r, hc, hq, hr⟩ := ih.2 s' hs
+    exact ⟨k, u, a, b, r, hc, hp.symm.trans hq, hr⟩
+  · intro s a b r k u hc hr _
+    refine ⟨fun h0 => by omega, fun s' hs => ?_⟩
+    have : s = s' := by omega
+    subst this
+    exact ⟨k, u, a, b, r, hc, List.Perm.refl _, hr⟩
+
+theorem TR.len {t : ℕ} {ws : List α} (h : TR G C ys t ws) : ws.length ≤ t + ys.length := by
+  refine TR.ind (P := fun t ws => ws.length ≤ t + ys.length) h (by simp) ?_ ?_
+  · intro s xs zs hp _ ih
+    rw [← hp.length_eq]; exact ih
+  · intro s a b r k u _ _ ih
+    simp only [List.length_append, List.length_replicate, List.length_cons] at ih ⊢
+    omega
+
+theorem TR.monoC {C' : Fin 4 → α → α → Prop} (hC : ∀ k a b, C k a b → C' k a b) {t : ℕ}
+    {ws : List α} (h : TR G C ys t ws) : TR G C' ys t ws :=
+  TR.ind (P := fun t ws => TR G C' ys t ws) h TR.done (fun _ _ _ hp _ ih => TR.perm hp ih)
+    (fun _ _ _ _ k u hc _ ih => TR.step k u (hC _ _ _ hc) ih)
+
+end Run
+
+def strictC (G : Fin 4 → α → α → α) (z : α) (A : Fin 4 → Prop) (I : α → Prop) :
+    Fin 4 → α → α → Prop :=
+  fun k a b => A k ∧ I a ∧ I b ∧ a ≠ b ∧ G k a b ≠ a ∧ G k a b ≠ b ∧ G k a b ≠ z
+
+theorem normalize [DecidableEq α] (G : Fin 4 → α → α → α) (z : α) (A : Fin 4 → Prop)
+    (I : α → Prop) (hI : ∀ k a b, I a → I b → I (G k a b))
+    (hz1 : ∀ k b, G k z b = z ∨ G k z b = b) (hz2 : ∀ k a, G k a z = z ∨ G k a z = a)
+    (hd : ∀ k a, G k a a = z ∨ G k a a = a) :
+    ∀ (t : ℕ) (S : α → Prop) (f : α), (∀ w, S w → I w) → f ≠ z → UC G A t S f →
+      ∃ t', t' ≤ t ∧ ∃ ws : List α, (∀ w ∈ ws, S w ∧ w ≠ z) ∧
+        TR G (strictC G z A I) [f] t' ws
+  | 0, S, f, _, hf, hu => ⟨0, le_rfl, [f], by simpa using ⟨hu, hf⟩, TR.done⟩
+  | t + 1, S, f, hS, hf, hu => by
+    rcases hu with hu | ⟨k, a, b, hk, ha, hb, hu⟩
+    · obtain ⟨t', ht, ws, hws, hr⟩ := normalize G z A I hI hz1 hz2 hd t S f hS hf hu
+      exact ⟨t', by omega, ws, hws, hr⟩
+    · obtain ⟨t', ht, ws, hws, hr⟩ := normalize G z A I hI hz1 hz2 hd t _ f (by
+        rintro w (rfl | hw)
+        · exact hI k a b (hS a ha) (hS b hb)
+        · exact hS w hw) hf hu
+      by_cases hg : S (G k a b)
+      · refine ⟨t', by omega, ws, fun w hw => ⟨?_, (hws w hw).2⟩, hr⟩
+        rcases (hws w hw).1 with rfl | h
+        · exact hg
+        · exact h
+      by_cases hc : G k a b ∈ ws
+      · have hgz : G k a b ≠ z := (hws _ hc).2
+        have hga : G k a b ≠ a := fun h => hg (by rw [h]; exact ha)
+        have hgb : G k a b ≠ b := fun h => hg (by rw [h]; exact hb)
+        have hab : a ≠ b := by
+          rintro rfl
+          rcases hd k a with h | h
+          · exact hgz h
+          · exact hga h
+        have haz : a ≠ z := by
+          rintro rfl
+          rcases hz1 k b with h | h
+          · exact hgz h
+          · exact hgb h
+        have hbz : b ≠ z := by
+          rintro rfl
+          rcases hz2 k a with h | h
+          · exact hgz h
+          · exact hga h
+        obtain ⟨u, hu1⟩ : ∃ u, List.count (G k a b) ws = u + 1 :=
+          ⟨List.count (G k a b) ws - 1, by have := List.count_pos_iff.2 hc; omega⟩
+        have hperm : ws.Perm (List.replicate (u + 1) (G k a b) ++ ws.filter (· ≠ G k a b)) := by
+          rw [← hu1, ← List.filter_eq]
+          have := List.filter_append_perm (fun x => decide (x = G k a b)) ws
+          refine this.symm.trans ?_
+          simp
+        refine ⟨t' + 1, by omega, a :: b :: ws.filter (· ≠ G k a b), ?_,
+          TR.step k u ⟨hk, hS a ha, hS b hb, hab, hga, hgb, hgz⟩ (TR.perm hperm hr)⟩
+        intro w hw
+        simp only [List.mem_cons, List.mem_filter, decide_eq_true_eq] at hw
+        rcases hw with rfl | rfl | ⟨hw, hne⟩
+        · exact ⟨ha, haz⟩
+        · exact ⟨hb, hbz⟩
+        · rcases (hws w hw).1 with h | h
+          · exact absurd h hne
+          · exact ⟨h, (hws w hw).2⟩
+      · refine ⟨t', by omega, ws, fun w hw => ⟨?_, (hws w hw).2⟩, hr⟩
+        rcases (hws w hw).1 with rfl | h
+        · exact absurd hw hc
+        · exact h
+
+theorem TR.map {G : Fin 4 → α → α → α} {G' : Fin 4 → β → β → β} {C : Fin 4 → α → α → Prop}
+    {C' : Fin 4 → β → β → Prop} (e : α → β) (he : ∀ k a b, e (G k a b) = G' k (e a) (e b))
+    (hC : ∀ k a b, C k a b → C' k (e a) (e b)) {ys : List α} {t : ℕ} {ws : List α}
+    (h : TR G C ys t ws) : TR G' C' (ys.map e) t (ws.map e) := by
+  refine TR.ind (P := fun t ws => TR G' C' (ys.map e) t (ws.map e)) h TR.done
+    (fun _ _ _ hp _ ih => TR.perm (hp.map e) ih) ?_
+  intro s a b r k u hc _ ih
+  rw [List.map_append, List.map_replicate, he] at ih
+  exact TR.step k u (hC _ _ _ hc) ih
+
+end Generic
+
+abbrev BF := (Fin 7 → Bool) → Bool
+
+def gF (k : Fin 4) (a b : BF) : BF := fun x => zeroGate k (a x) (b x)
+
+def var (i : Fin 7) : BF := fun x => x i
+
+def gM (k a b : ℕ) : ℕ :=
+  match k with
+  | 0 => a &&& b
+  | 1 => a ||| b
+  | 2 => a ^^^ (a &&& b)
+  | _ => b ^^^ (a &&& b)
+
+def gN (k : Fin 4) (a b : ℕ) : ℕ := gM k.val a b
+
+theorem gN_testBit (k : Fin 4) (a b i : ℕ) :
+    (gN k a b).testBit i = zeroGate k (a.testBit i) (b.testBit i) := by
+  fin_cases k <;>
+    simp [gN, gM, zeroGate, Nat.testBit_and, Nat.testBit_or, Nat.testBit_xor] <;>
+    cases a.testBit i <;> cases b.testBit i <;> rfl
+
+theorem gN_zero_left (k : Fin 4) (b : ℕ) : gN k 0 b = 0 ∨ gN k 0 b = b := by
+  fin_cases k <;> simp [gN, gM]
+
+theorem gN_zero_right (k : Fin 4) (a : ℕ) : gN k a 0 = 0 ∨ gN k a 0 = a := by
+  fin_cases k <;> simp [gN, gM]
+
+theorem gN_self (k : Fin 4) (a : ℕ) : gN k a a = 0 ∨ gN k a a = a := by
+  fin_cases k <;> simp [gN, gM]
+
+theorem gN_lt (k : Fin 4) (a b : ℕ) (ha : a < 1024) (hb : b < 1024) : gN k a b < 1024 := by
+  apply Nat.lt_pow_two_of_testBit (n := 10)
+  intro i hi
+  have hp : (1024 : ℕ) ≤ 2 ^ i :=
+    le_trans (by norm_num) (Nat.pow_le_pow_right (show 0 < 2 by norm_num) hi)
+  rw [gN_testBit, Nat.testBit_lt_two_pow (lt_of_lt_of_le ha hp),
+    Nat.testBit_lt_two_pow (lt_of_lt_of_le hb hp)]
+  fin_cases k <;> rfl
+
+def enc {ρ : Type} (w : ρ → Bool) : List ρ → ℕ
+  | [] => 0
+  | p :: t => Nat.bit (w p) (enc w t)
+
+theorem enc_testBit {ρ : Type} (w : ρ → Bool) : ∀ (l : List ρ) (j : ℕ),
+    (enc w l).testBit j = (l.map w).getD j false
+  | [], j => by simp [enc]
+  | p :: t, 0 => by simp [enc]
+  | p :: t, j + 1 => by simp [enc, Nat.testBit_bit_succ, enc_testBit w t j]
+
+theorem enc_gate {ρ : Type} (k : Fin 4) (a b : ρ → Bool) (l : List ρ) :
+    enc (fun r => zeroGate k (a r) (b r)) l = gN k (enc a l) (enc b l) := by
+  apply Nat.eq_of_testBit_eq
+  intro j
+  rw [gN_testBit, enc_testBit, enc_testBit, enc_testBit]
+  by_cases h : j < l.length
+  · simp [h]
+  · rw [List.getD_eq_default _ _ (by simp; omega), List.getD_eq_default _ _ (by simp; omega),
+      List.getD_eq_default _ _ (by simp; omega)]
+    fin_cases k <;> rfl
+
+theorem enc_gF (k : Fin 4) (a b : BF) (l : List (Fin 7 → Bool)) :
+    enc (gF k a b) l = gN k (enc a l) (enc b l) := enc_gate k a b l
+
+theorem enc_lt {ρ : Type} (w : ρ → Bool) (l : List ρ) : enc w l < 2 ^ l.length := by
+  apply Nat.lt_pow_two_of_testBit
+  intro i hi
+  rw [enc_testBit, List.getD_eq_default _ _ (by simp; omega)]
+
+theorem TRN_det {C : Fin 4 → ℕ → ℕ → Prop} {y : ℕ} {s : ℕ} {ws : List ℕ}
+    (h : TR gN C [y] s ws) (i j : ℕ) :
+    (∀ t ∈ ws, t.testBit i = t.testBit j) → y.testBit i = y.testBit j := by
+  refine TR.ind (P := fun _ ws => (∀ t ∈ ws, t.testBit i = t.testBit j) →
+    y.testBit i = y.testBit j) h (fun h => h y (by simp)) ?_ ?_
+  · intro s xs zs hp _ ih hz
+    exact ih fun t ht => hz t (hp.mem_iff.1 ht)
+  · intro s a b r k u _ _ ih hz
+    apply ih
+    intro t ht
+    rcases List.mem_append.1 ht with ht | ht
+    · rw [List.eq_of_mem_replicate ht, gN_testBit, gN_testBit, hz a (by simp), hz b (by simp)]
+    · exact hz t (by simp [ht])
+
+theorem TRN_zp {C : Fin 4 → ℕ → ℕ → Prop} {y : ℕ} {s : ℕ} {ws : List ℕ}
+    (h : TR gN C [y] s ws) (i : ℕ) :
+    (∀ t ∈ ws, t.testBit i = false) → y.testBit i = false := by
+  refine TR.ind (P := fun _ ws => (∀ t ∈ ws, t.testBit i = false) →
+    y.testBit i = false) h (fun h => h y (by simp)) ?_ ?_
+  · intro s xs zs hp _ ih hz
+    exact ih fun t ht => hz t (hp.mem_iff.1 ht)
+  · intro s a b r k u _ _ ih hz
+    apply ih
+    intro t ht
+    rcases List.mem_append.1 ht with ht | ht
+    · rw [List.eq_of_mem_replicate ht, gN_testBit, hz a (by simp), hz b (by simp)]
+      fin_cases k <;> rfl
+    · exact hz t (by simp [ht])
+
+def sg (p t : ℕ) : ℕ := if t.testBit p then t ^^^ 1023 else t
+
+def covB (f : ℕ → ℕ) (ws : List ℕ) : Bool :=
+  ws.foldl (fun acc t => acc ||| f t) 0 &&& 1008 == 1008
+
+def cov (ws : List ℕ) : Bool :=
+  covB id ws && covB (sg 0) ws && covB (sg 1) ws && covB (sg 2) ws && covB (sg 3) ws
+
+theorem fold_bit (f : ℕ → ℕ) (i : ℕ) : ∀ (ws : List ℕ) (a : ℕ),
+    (ws.foldl (fun acc t => acc ||| f t) a).testBit i =
+      (a.testBit i || ws.any fun t => (f t).testBit i)
+  | [], a => by simp
+  | t :: ws, a => by
+    rw [List.foldl_cons, fold_bit f i ws, Nat.testBit_or, List.any_cons, Bool.or_assoc]
+
+theorem covB_iff (f : ℕ → ℕ) (ws : List ℕ) :
+    covB f ws = true ↔
+      ∀ i, (1008 : ℕ).testBit i = true → ∃ t ∈ ws, (f t).testBit i = true := by
+  unfold covB
+  rw [beq_iff_eq]
+  constructor
+  · intro h i hi
+    have h1 := congrArg (fun n => n.testBit i) h
+    simp only [Nat.testBit_and, hi, Bool.and_true, fold_bit, Nat.zero_testBit, Bool.false_or,
+      List.any_eq_true] at h1
+    exact h1
+  · intro h
+    apply Nat.eq_of_testBit_eq
+    intro i
+    rw [Nat.testBit_and]
+    cases hi : (1008 : ℕ).testBit i
+    · simp
+    · rw [Bool.and_true, fold_bit, Nat.zero_testBit, Bool.false_or, List.any_eq_true]
+      exact h i hi
+
+theorem sg_bit (p t i : ℕ) (hi : (1008 : ℕ).testBit i = true) :
+    (sg p t).testBit i = (t.testBit i != t.testBit p) := by
+  have h1023 : (1023 : ℕ).testBit i = true := by
+    have hlt : i < 10 := by
+      by_contra hc
+      have h2 : (1008 : ℕ) < 2 ^ i :=
+        lt_of_lt_of_le (by norm_num) (Nat.pow_le_pow_right (by norm_num) (not_lt.1 hc))
+      rw [Nat.testBit_lt_two_pow h2] at hi
+      exact Bool.noConfusion hi
+    interval_cases i <;> rfl
+  have e : (sg p t).testBit i =
+      if t.testBit p = true then (t.testBit i ^^ true) else t.testBit i := by
+    unfold sg
+    split_ifs with h
+    · rw [Nat.testBit_xor, h1023]
+    · rfl
+  rw [e]
+  cases t.testBit i <;> cases t.testBit p <;> rfl
+
+theorem TRN_cov {C : Fin 4 → ℕ → ℕ → Prop} {s : ℕ} {ws : List ℕ}
+    (h : TR gN C [1008] s ws) : cov ws = true := by
+  have hd := TRN_det h
+  have hz := TRN_zp h
+  have k1 : ∀ i, (1008 : ℕ).testBit i = true → ∃ t ∈ ws, (id t).testBit i = true := by
+    intro i hi
+    by_contra hc
+    have h1 : ∀ t ∈ ws, t.testBit i = false := by
+      intro t ht
+      by_contra h2
+      exact hc ⟨t, ht, by simpa using h2⟩
+    rw [hz i h1] at hi
+    exact Bool.noConfusion hi
+  have k2 : ∀ p, (1008 : ℕ).testBit p = false → ∀ i, (1008 : ℕ).testBit i = true →
+      ∃ t ∈ ws, (sg p t).testBit i = true := by
+    intro p hp i hi
+    by_contra hc
+    have h1 : ∀ t ∈ ws, t.testBit i = t.testBit p := by
+      intro t ht
+      by_contra h2
+      refine hc ⟨t, ht, ?_⟩
+      rw [sg_bit p t i hi]
+      simpa using h2
+    rw [hd i p h1, hp] at hi
+    exact Bool.noConfusion hi
+  simp only [cov, Bool.and_eq_true, covB_iff]
+  exact ⟨⟨⟨⟨k1, k2 0 (by decide)⟩, k2 1 (by decide)⟩, k2 2 (by decide)⟩, k2 3 (by decide)⟩
+
+def tryG (g a b : ℕ) (f : ℕ → Bool) : Bool :=
+  match g with
+  | 0 => false
+  | g' + 1 => g' + 1 != a && g' + 1 != b && f (g' + 1)
+
+theorem tryG_iff (g a b : ℕ) (f : ℕ → Bool) :
+    tryG g a b f = true ↔ g ≠ 0 ∧ g ≠ a ∧ g ≠ b ∧ f g = true := by
+  cases g <;> simp [tryG, and_assoc]
+
+def search : ℕ → List ℕ → Bool
+  | 0, ws => decide (ws = [1008])
+  | s + 1, ws =>
+    decide (ws.length ≤ s + 2) && cov ws &&
+      ws.dedup.any fun a => ws.dedup.any fun b => decide (a < b) &&
+        [0, 1, 2, 3].any fun k =>
+          tryG (gM k a b) a b fun g =>
+            (List.range (s + 3 - ws.length)).any fun u =>
+              search s (List.replicate (u + 1) g ++ (ws.erase a).erase b)
+
+theorem search_succ (s : ℕ) (ws : List ℕ) :
+    search (s + 1) ws = true ↔ ws.length ≤ s + 2 ∧ cov ws = true ∧
+      ∃ a ∈ ws, ∃ b ∈ ws, a < b ∧ ∃ k, k < 4 ∧ gM k a b ≠ 0 ∧ gM k a b ≠ a ∧ gM k a b ≠ b ∧
+        ∃ u, u < s + 3 - ws.length ∧
+          search s (List.replicate (u + 1) (gM k a b) ++ (ws.erase a).erase b) = true := by
+  simp only [search, Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true, List.mem_dedup,
+    tryG_iff, List.mem_range, and_assoc]
+  constructor
+  · rintro ⟨h1, h2, a, ha, b, hb, hab, k, hk, h3⟩
+    refine ⟨h1, h2, a, ha, b, hb, hab, k, ?_, h3⟩
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hk
+    omega
+  · rintro ⟨h1, h2, a, ha, b, hb, hab, k, hk, h3⟩
+    refine ⟨h1, h2, a, ha, b, hb, hab, k, ?_, h3⟩
+    simp only [List.mem_cons, List.not_mem_nil, or_false]
+    omega
+
+theorem cov_perm {xs zs : List ℕ} (hp : xs.Perm zs) (h : cov xs = true) : cov zs = true := by
+  simp only [cov, Bool.and_eq_true, covB_iff] at h ⊢
+  have key : ∀ f : ℕ → ℕ,
+      (∀ i, (1008 : ℕ).testBit i = true → ∃ t ∈ xs, (f t).testBit i = true) →
+      ∀ i, (1008 : ℕ).testBit i = true → ∃ t ∈ zs, (f t).testBit i = true :=
+    fun f hf i hi => let ⟨t, ht, h3⟩ := hf i hi; ⟨t, hp.mem_iff.1 ht, h3⟩
+  exact ⟨⟨⟨⟨key _ h.1.1.1.1, key _ h.1.1.1.2⟩, key _ h.1.1.2⟩, key _ h.1.2⟩, key _ h.2⟩
+
+theorem search_perm : ∀ (s : ℕ) (xs zs : List ℕ), xs.Perm zs → search s xs = true →
+    search s zs = true
+  | 0, xs, zs, hp, h => by
+    simp only [search, decide_eq_true_eq] at h ⊢
+    subst h
+    exact List.perm_singleton.1 hp.symm
+  | s + 1, xs, zs, hp, h => by
+    rw [search_succ] at h ⊢
+    obtain ⟨h1, h2, a, ha, b, hb, hab, k, hk, h3, h4, h5, u, hu, h6⟩ := h
+    refine ⟨hp.length_eq ▸ h1, cov_perm hp h2, a, hp.mem_iff.1 ha, b, hp.mem_iff.1 hb, hab, k,
+      hk, h3, h4, h5, u, hp.length_eq ▸ hu, ?_⟩
+    exact search_perm s _ _ (List.Perm.append_left _ ((hp.erase a).erase b)) h6
+
+theorem gM_swap (k a b : ℕ) (hk : k < 4) :
+    ∃ k', k' < 4 ∧ gM k' b a = gM k a b := by
+  interval_cases k
+  · exact ⟨0, by omega, by simp [gM, Nat.and_comm]⟩
+  · exact ⟨1, by omega, by simp [gM, Nat.or_comm]⟩
+  · exact ⟨3, by omega, by simp [gM, Nat.and_comm]⟩
+  · exact ⟨2, by omega, by simp [gM, Nat.and_comm]⟩
+
+abbrev NR (s : ℕ) (ws : List ℕ) : Prop :=
+  TR gN (strictC gN 0 (fun _ => True) fun t => t < 1024) [1008] s ws
+
+theorem run_search {s : ℕ} {ws : List ℕ} (h : NR s ws) : search s ws = true := by
+  refine TR.ind (P := fun s ws => search s ws = true) h (by simp [search]) ?_ ?_
+  · intro s xs zs hp _ ih
+    exact search_perm s xs zs hp ih
+  · intro s a b r k u hc hr ih
+    have hrun := TR.step k u hc hr
+    obtain ⟨-, -, -, hab, hga, hgb, hgz⟩ := hc
+    have hlen := TR.len hr
+    simp only [List.length_append, List.length_replicate, List.length_singleton] at hlen
+    rw [search_succ]
+    refine ⟨by have := TR.len hrun; simpa using this, TRN_cov hrun, ?_⟩
+    rcases Nat.lt_or_gt_of_ne hab with hlt | hlt
+    · refine ⟨a, by simp, b, by simp, hlt, k.val, k.isLt, hgz, hga, hgb, u, ?_, ?_⟩
+      · simp only [List.length_cons]; omega
+      · have : ((a :: b :: r).erase a).erase b = r := by simp
+        rw [this]
+        exact ih
+    · obtain ⟨k', hk', he⟩ := gM_swap k.val a b k.isLt
+      have he' : gM k' b a = gN k a b := he
+      refine ⟨b, by simp, a, by simp, hlt, k', hk', by rw [he']; exact hgz, by rw [he']; exact hgb,
+        by rw [he']; exact hga, u, ?_, ?_⟩
+      · simp only [List.length_cons]; omega
+      · rw [he']
+        have : ((a :: b :: r).erase b).erase a = r := by
+          rw [List.erase_cons_tail (by simpa using hab), List.erase_cons_head,
+            List.erase_cons_head]
+        rw [this]
+        exact ih
+
+def bperm (rho : List ℕ) (t : ℕ) : ℕ := enc (fun i => t.testBit i) rho
+
+theorem bperm_gN (rho : List ℕ) (k : Fin 4) (a b : ℕ) :
+    bperm rho (gN k a b) = gN k (bperm rho a) (bperm rho b) := by
+  unfold bperm
+  rw [← enc_gate]
+  congr 1
+  funext i
+  exact gN_testBit k a b i
+
+theorem NR_perm (rho : List ℕ) (hlen : rho.length = 10)
+    (hinv : ∀ t, t < 1024 → bperm rho (bperm rho t) = t) (h0 : bperm rho 0 = 0)
+    (h1008 : bperm rho 1008 = 1008) {s : ℕ} {ws : List ℕ} (h : NR s ws) :
+    NR s (ws.map (bperm rho)) := by
+  have hlt : ∀ t, bperm rho t < 1024 := fun t => by
+    have := enc_lt (fun i => t.testBit i) rho
+    rw [hlen] at this
+    exact this
+  have hinj : ∀ a b, a < 1024 → b < 1024 → bperm rho a = bperm rho b → a = b := by
+    intro a b ha hb he
+    rw [← hinv a ha, ← hinv b hb, he]
+  have h1 := TR.map (C' := strictC gN 0 (fun _ => True) fun t => t < 1024) (bperm rho)
+    (bperm_gN rho) (by
+      rintro k a b ⟨hk, ha, hb, hab, hga, hgb, hgz⟩
+      have hg := gN_lt k a b ha hb
+      refine ⟨hk, hlt a, hlt b, fun e => hab (hinj a b ha hb e), ?_, ?_, ?_⟩
+      · rw [← bperm_gN]; exact fun e => hga (hinj _ _ hg ha e)
+      · rw [← bperm_gN]; exact fun e => hgb (hinj _ _ hg hb e)
+      · rw [← bperm_gN, ← h0]; exact fun e => hgz (hinj _ _ hg (by norm_num) e)) h
+  simp only [List.map_cons, List.map_nil, h1008] at h1
+  exact h1
+
+def mk (m0 m1 m2 m3 : ℕ) : List ℕ :=
+  List.replicate m0 113 ++ List.replicate m1 402 ++ List.replicate m2 676 ++ List.replicate m3 840
+
+theorem mk_perm (ws : List ℕ) (h : ∀ w ∈ ws, w = 113 ∨ w = 402 ∨ w = 676 ∨ w = 840) :
+    ws.Perm (mk (ws.count 113) (ws.count 402) (ws.count 676) (ws.count 840)) := by
+  rw [List.perm_iff_count]
+  intro a
+  simp only [mk, List.count_append, List.count_replicate]
+  by_cases h0 : a = 113
+  · subst h0; simp
+  by_cases h1 : a = 402
+  · subst h1; simp
+  by_cases h2 : a = 676
+  · subst h2; simp
+  by_cases h3 : a = 840
+  · subst h3; simp
+  have : a ∉ ws := fun hm => by rcases h a hm with h | h | h | h <;> contradiction
+  simp [List.count_eq_zero_of_not_mem this, Ne.symm h0, Ne.symm h1, Ne.symm h2, Ne.symm h3]
+
+def Good (s m0 m1 m2 m3 : ℕ) : Prop := ∃ ws : List ℕ, ws.Perm (mk m0 m1 m2 m3) ∧ NR s ws
+
+def rho01 : List ℕ := [1, 0, 2, 3, 4, 7, 8, 5, 6, 9]
+
+def rho12 : List ℕ := [0, 2, 1, 3, 5, 4, 6, 7, 9, 8]
+
+def rho23 : List ℕ := [0, 1, 3, 2, 4, 6, 5, 8, 7, 9]
+
+theorem inv01 : ∀ t, t < 1024 → bperm rho01 (bperm rho01 t) = t := by decide +kernel
+
+theorem inv12 : ∀ t, t < 1024 → bperm rho12 (bperm rho12 t) = t := by decide +kernel
+
+theorem inv23 : ∀ t, t < 1024 → bperm rho23 (bperm rho23 t) = t := by decide +kernel
+
+theorem good01 {s m0 m1 m2 m3 : ℕ} (h : Good s m0 m1 m2 m3) : Good s m1 m0 m2 m3 := by
+  obtain ⟨ws, hp, hr⟩ := h
+  refine ⟨ws.map (bperm rho01), (hp.map _).trans ?_,
+    NR_perm rho01 rfl inv01 (by decide) (by decide) hr⟩
+  have e1 : bperm rho01 113 = 402 := by decide
+  have e2 : bperm rho01 402 = 113 := by decide
+  have e3 : bperm rho01 676 = 676 := by decide
+  have e4 : bperm rho01 840 = 840 := by decide
+  simp only [mk, List.map_append, List.map_replicate, e1, e2, e3, e4]
+  rw [List.perm_iff_count]
+  intro a
+  simp only [List.count_append, List.count_replicate]
+  omega
+
+theorem good12 {s m0 m1 m2 m3 : ℕ} (h : Good s m0 m1 m2 m3) : Good s m0 m2 m1 m3 := by
+  obtain ⟨ws, hp, hr⟩ := h
+  refine ⟨ws.map (bperm rho12), (hp.map _).trans ?_,
+    NR_perm rho12 rfl inv12 (by decide) (by decide) hr⟩
+  have e1 : bperm rho12 113 = 113 := by decide
+  have e2 : bperm rho12 402 = 676 := by decide
+  have e3 : bperm rho12 676 = 402 := by decide
+  have e4 : bperm rho12 840 = 840 := by decide
+  simp only [mk, List.map_append, List.map_replicate, e1, e2, e3, e4]
+  rw [List.perm_iff_count]
+  intro a
+  simp only [List.count_append, List.count_replicate]
+  omega
+
+theorem good23 {s m0 m1 m2 m3 : ℕ} (h : Good s m0 m1 m2 m3) : Good s m0 m1 m3 m2 := by
+  obtain ⟨ws, hp, hr⟩ := h
+  refine ⟨ws.map (bperm rho23), (hp.map _).trans ?_,
+    NR_perm rho23 rfl inv23 (by decide) (by decide) hr⟩
+  have e1 : bperm rho23 113 = 113 := by decide
+  have e2 : bperm rho23 402 = 402 := by decide
+  have e3 : bperm rho23 676 = 840 := by decide
+  have e4 : bperm rho23 840 = 676 := by decide
+  simp only [mk, List.map_append, List.map_replicate, e1, e2, e3, e4]
+  rw [List.perm_iff_count]
+  intro a
+  simp only [List.count_append, List.count_replicate]
+  omega
+
+theorem good_sorted (s : ℕ) : ∀ (n m0 m1 m2 m3 : ℕ), m1 + 2 * m2 + 3 * m3 ≤ n →
+    Good s m0 m1 m2 m3 →
+    ∃ a b c d, d ≤ c ∧ c ≤ b ∧ b ≤ a ∧ a + b + c + d = m0 + m1 + m2 + m3 ∧ Good s a b c d
+  | 0, m0, m1, m2, m3, hn, h => ⟨m0, m1, m2, m3, by omega, by omega, by omega, rfl, h⟩
+  | n + 1, m0, m1, m2, m3, hn, h => by
+    by_cases h1 : m1 ≤ m0
+    · by_cases h2 : m2 ≤ m1
+      · by_cases h3 : m3 ≤ m2
+        · exact ⟨m0, m1, m2, m3, h3, h2, h1, rfl, h⟩
+        · obtain ⟨a, b, c, d, q1, q2, q3, q4, q5⟩ :=
+            good_sorted s n m0 m1 m3 m2 (by omega) (good23 h)
+          exact ⟨a, b, c, d, q1, q2, q3, by omega, q5⟩
+      · obtain ⟨a, b, c, d, q1, q2, q3, q4, q5⟩ :=
+          good_sorted s n m0 m2 m1 m3 (by omega) (good12 h)
+        exact ⟨a, b, c, d, q1, q2, q3, by omega, q5⟩
+    · obtain ⟨a, b, c, d, q1, q2, q3, q4, q5⟩ :=
+        good_sorted s n m1 m0 m2 m3 (by omega) (good01 h)
+      exact ⟨a, b, c, d, q1, q2, q3, by omega, q5⟩
+
+def searchS (s : ℕ) : Bool :=
+  (List.range (s + 2)).any fun m0 => (List.range (m0 + 1)).any fun m1 =>
+    (List.range (m1 + 1)).any fun m2 => (List.range (m2 + 1)).any fun m3 =>
+      search s (mk m0 m1 m2 m3)
+
+theorem run_searchS {s : ℕ} {ws : List ℕ} (h : NR s ws)
+    (hw : ∀ w ∈ ws, w = 113 ∨ w = 402 ∨ w = 676 ∨ w = 840) : searchS s = true := by
+  have hp := mk_perm ws hw
+  have hl := TR.len h
+  rw [hp.length_eq] at hl
+  simp only [mk, List.length_append, List.length_replicate, List.length_singleton] at hl
+  obtain ⟨a, b, c, d, q1, q2, q3, q4, ws', hp', hr'⟩ :=
+    good_sorted s _ _ _ _ _ le_rfl ⟨ws, hp, h⟩
+  have hs := search_perm s _ _ hp' (run_search hr')
+  simp only [searchS, List.any_eq_true, List.mem_range]
+  exact ⟨a, by omega, b, by omega, c, by omega, d, by omega, hs⟩
+
+set_option maxRecDepth 100000 in
+theorem searchS_false : (List.range 7).all (fun s => !searchS s) = true := by
+  decide +kernel
+
+theorem U4 (ι : Fin 4 → Fin 7) (hι : Function.Injective ι) (F : BF)
+    (hs : ∀ j, F (singleInput (ι j)) = false)
+    (hp : ∀ j j', j ≠ j' → F (pairInput (ι j) (ι j')) = true) :
+    ¬ UC gF (fun _ => True) 6 (fun w => ∃ j, w = var (ι j)) F := by
+  intro hu
+  let rows : List (Fin 7 → Bool) := [singleInput (ι 0), singleInput (ι 1), singleInput (ι 2),
+    singleInput (ι 3), pairInput (ι 0) (ι 1), pairInput (ι 0) (ι 2), pairInput (ι 0) (ι 3),
+    pairInput (ι 1) (ι 2), pairInput (ι 1) (ι 3), pairInput (ι 2) (ι 3)]
+  have hF : enc F rows = 1008 := by
+    simp only [rows, enc, hs, hp 0 1 (by decide), hp 0 2 (by decide), hp 0 3 (by decide),
+      hp 1 2 (by decide), hp 1 3 (by decide), hp 2 3 (by decide)]
+    rfl
+  have hv : ∀ j, enc (var (ι j)) rows = 113 ∨ enc (var (ι j)) rows = 402 ∨
+      enc (var (ι j)) rows = 676 ∨ enc (var (ι j)) rows = 840 := by
+    intro j
+    fin_cases j <;>
+      simp [rows, enc, var, singleInput, pairInput, hι.eq_iff, Nat.bit]
+  have hu2 : UC gN (fun _ => True) 6
+      (fun w => w = 113 ∨ w = 402 ∨ w = 676 ∨ w = 840) (enc F rows) :=
+    UC_map (fun w => enc w rows) (fun k a b => enc_gF k a b rows) 6 _ _ F
+      (by rintro w ⟨j, rfl⟩; exact hv j) hu
+  rw [hF] at hu2
+  obtain ⟨t', ht, ws, hws, hr⟩ := normalize gN 0 (fun _ => True) (fun t => t < 1024) gN_lt
+    gN_zero_left gN_zero_right gN_self 6 _ 1008
+    (by rintro w (rfl | rfl | rfl | rfl) <;> norm_num) (by decide) hu2
+  have h1 := run_searchS hr fun w hw => (hws w hw).1
+  have h2 := searchS_false
+  rw [List.all_eq_true] at h2
+  have h3 := h2 t' (List.mem_range.2 (by omega))
+  rw [h1] at h3
+  exact Bool.noConfusion h3
+
+def zF : BF := fun _ => false
+
+theorem gF_zero_left (k : Fin 4) (b : BF) : gF k zF b = zF ∨ gF k zF b = b := by
+  fin_cases k
+  · exact Or.inl (funext fun x => by simp [gF, zF, zeroGate])
+  · exact Or.inr (funext fun x => by simp [gF, zF, zeroGate])
+  · exact Or.inl (funext fun x => by simp [gF, zF, zeroGate])
+  · exact Or.inr (funext fun x => by simp [gF, zF, zeroGate])
+
+theorem gF_zero_right (k : Fin 4) (a : BF) : gF k a zF = zF ∨ gF k a zF = a := by
+  fin_cases k
+  · exact Or.inl (funext fun x => by simp [gF, zF, zeroGate])
+  · exact Or.inr (funext fun x => by simp [gF, zF, zeroGate])
+  · exact Or.inr (funext fun x => by simp [gF, zF, zeroGate])
+  · exact Or.inl (funext fun x => by simp [gF, zF, zeroGate])
+
+theorem gF_self (k : Fin 4) (a : BF) : gF k a a = zF ∨ gF k a a = a := by
+  fin_cases k
+  · exact Or.inr (funext fun x => by simp [gF, zeroGate])
+  · exact Or.inr (funext fun x => by simp [gF, zeroGate])
+  · exact Or.inl (funext fun x => by simp [gF, zF, zeroGate])
+  · exact Or.inl (funext fun x => by simp [gF, zF, zeroGate])
+
+theorem gF_zero_zero (k : Fin 4) : gF k zF zF = zF := by
+  fin_cases k <;> exact funext fun x => by simp [gF, zF, zeroGate]
+
+theorem TRF_det {C : Fin 4 → BF → BF → Prop} {ys : List BF} {s : ℕ} {ws : List BF}
+    (h : TR gF C ys s ws) (x x' : Fin 7 → Bool) :
+    (∀ w ∈ ws, w x = w x') → ∀ y ∈ ys, y x = y x' := by
+  refine TR.ind (P := fun _ ws => (∀ w ∈ ws, w x = w x') → ∀ y ∈ ys, y x = y x') h
+    (fun h => h) ?_ ?_
+  · intro s xs zs hp _ ih hz
+    exact ih fun t ht => hz t (hp.mem_iff.1 ht)
+  · intro s a b r k u _ _ ih hz
+    apply ih
+    intro t ht
+    rcases List.mem_append.1 ht with ht | ht
+    · rw [List.eq_of_mem_replicate ht]
+      show zeroGate k (a x) (b x) = zeroGate k (a x') (b x')
+      rw [hz a (by simp), hz b (by simp)]
+    · exact hz t (by simp [ht])
+
+def MonoA : Fin 4 → Prop := fun k => k.val < 2
+
+theorem mono_cases (k : Fin 4) (hk : MonoA k) : k = 0 ∨ k = 1 := by
+  fin_cases k <;> simp_all [MonoA]
+
+theorem gF_and (a b : BF) : gF 0 a b = fun p => a p && b p := rfl
+
+theorem gF_or (a b : BF) : gF 1 a b = fun p => a p || b p := rfl
+
+open PEqualNP.CircuitLowerBounds PEqualNP.MetaComplexity
+
+def gv (g : Gate) (W : List BF) : BF :=
+  fun x => g.op.eval (g.inputs.map fun i => (W.getD i zF) x)
+
+def wiresF : List Gate → List BF → List BF
+  | [], W => W
+  | g :: gs, W => wiresF gs (W ++ [gv g W])
+
+theorem getD_map_x (W : List BF) (i : ℕ) (x : Fin 7 → Bool) :
+    (W.map fun w => w x).getD i false = (W.getD i zF) x := by
+  rw [List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_map]
+  cases W[i]? <;> rfl
+
+theorem wires_eq (x : Fin 7 → Bool) : ∀ (gs : List Gate) (W : List BF),
+    gs.foldl (fun w g => w ++ [g.op.eval (g.inputs.map fun i => w.getD i false)])
+      (W.map fun w => w x) = (wiresF gs W).map fun w => w x
+  | [], W => rfl
+  | g :: gs, W => by
+    simp only [List.foldl_cons, wiresF]
+    rw [← wires_eq x gs (W ++ [gv g W])]
+    congr 1
+    simp only [List.map_append, List.map_cons, List.map_nil, gv, getD_map_x]
+
+theorem getD_mem (W : List BF) (i : ℕ) : W.getD i zF ∈ W ∨ W.getD i zF = zF := by
+  rw [List.getD_eq_getElem?_getD]
+  rcases h : W[i]? with _ | a
+  · exact Or.inr rfl
+  · exact Or.inl (List.mem_of_getElem? h)
+
+theorem gate_form (g : Gate) (W : List BF)
+    (hop : g.op ∈ ({GateOp.and, GateOp.or, GateOp.not} : Set GateOp))
+    (hl : g.inputs.length ≤ 2) :
+    gv g W = zF ∨ gv g W = (fun _ => true) ∨
+    (∃ a, (a ∈ W ∨ a = zF) ∧ gv g W = a) ∨
+    (∃ a, (a ∈ W ∨ a = zF) ∧ gv g W = fun x => !a x) ∨
+    (∃ k a b, MonoA k ∧ (a ∈ W ∨ a = zF) ∧ (b ∈ W ∨ b = zF) ∧ gv g W = gF k a b) := by
+  rcases g with ⟨op, ins⟩
+  simp only [Set.mem_insert_iff, Set.mem_singleton_iff] at hop
+  rcases ins with _ | ⟨i, _ | ⟨j, _ | ⟨l, rest⟩⟩⟩
+  · rcases hop with rfl | rfl | rfl
+    · exact Or.inr (Or.inl (funext fun x => by simp [gv, GateOp.eval]))
+    · exact Or.inl (funext fun x => by simp [gv, GateOp.eval, zF])
+    · exact Or.inr (Or.inl (funext fun x => by simp [gv, GateOp.eval]))
+  · rcases hop with rfl | rfl | rfl
+    · exact Or.inr (Or.inr (Or.inl ⟨W.getD i zF, getD_mem W i,
+        funext fun x => by simp [gv, GateOp.eval]⟩))
+    · exact Or.inr (Or.inr (Or.inl ⟨W.getD i zF, getD_mem W i,
+        funext fun x => by simp [gv, GateOp.eval]⟩))
+    · exact Or.inr (Or.inr (Or.inr (Or.inl ⟨W.getD i zF, getD_mem W i,
+        funext fun x => by simp [gv, GateOp.eval]⟩)))
+  · rcases hop with rfl | rfl | rfl
+    · exact Or.inr (Or.inr (Or.inr (Or.inr ⟨0, W.getD i zF, W.getD j zF, by simp [MonoA],
+        getD_mem W i, getD_mem W j, funext fun x => by simp [gv, GateOp.eval, gF_and]⟩)))
+    · exact Or.inr (Or.inr (Or.inr (Or.inr ⟨1, W.getD i zF, W.getD j zF, by simp [MonoA],
+        getD_mem W i, getD_mem W j, funext fun x => by simp [gv, GateOp.eval, gF_or]⟩)))
+    · exact Or.inr (Or.inr (Or.inr (Or.inl ⟨W.getD i zF, getD_mem W i,
+        funext fun x => by simp [gv, GateOp.eval]⟩)))
+  · simp at hl
+
+def ori (w : BF) : BF := fun x => xor (w x) (w fun _ => false)
+
+theorem ori_zero : ori zF = zF := funext fun x => by simp [ori, zF]
+
+theorem ori_true : ori (fun _ => true) = zF := funext fun x => by simp [ori, zF]
+
+theorem ori_not (a : BF) : ori (fun x => !a x) = ori a :=
+  funext fun x => by
+    simp only [ori]
+    cases a x <;> cases a (fun _ => false) <;> rfl
+
+theorem ori_zp {w : BF} (h : w (fun _ => false) = false) : ori w = w :=
+  funext fun x => by simp [ori, h]
+
+theorem ori_gate (k : Fin 4) (hk : MonoA k) (a b : BF) :
+    ∃ k', ori (gF k a b) = gF k' (ori a) (ori b) := by
+  rcases mono_cases k hk with rfl | rfl
+  · cases hu : a (fun _ => false) <;> cases hv : b (fun _ => false)
+    · exact ⟨0, funext fun x => by
+        cases hax : a x <;> cases hbx : b x <;> simp [ori, gF, zeroGate, hu, hv, hax, hbx]⟩
+    · exact ⟨2, funext fun x => by
+        cases hax : a x <;> cases hbx : b x <;> simp [ori, gF, zeroGate, hu, hv, hax, hbx]⟩
+    · exact ⟨3, funext fun x => by
+        cases hax : a x <;> cases hbx : b x <;> simp [ori, gF, zeroGate, hu, hv, hax, hbx]⟩
+    · exact ⟨1, funext fun x => by
+        cases hax : a x <;> cases hbx : b x <;> simp [ori, gF, zeroGate, hu, hv, hax, hbx]⟩
+  · cases hu : a (fun _ => false) <;> cases hv : b (fun _ => false)
+    · exact ⟨1, funext fun x => by
+        cases hax : a x <;> cases hbx : b x <;> simp [ori, gF, zeroGate, hu, hv, hax, hbx]⟩
+    · exact ⟨3, funext fun x => by
+        cases hax : a x <;> cases hbx : b x <;> simp [ori, gF, zeroGate, hu, hv, hax, hbx]⟩
+    · exact ⟨2, funext fun x => by
+        cases hax : a x <;> cases hbx : b x <;> simp [ori, gF, zeroGate, hu, hv, hax, hbx]⟩
+    · exact ⟨0, funext fun x => by
+        cases hax : a x <;> cases hbx : b x <;> simp [ori, gF, zeroGate, hu, hv, hax, hbx]⟩
+
+abbrev GOK (gs : List Gate) : Prop :=
+  ∀ g ∈ gs, g.op ∈ ({GateOp.and, GateOp.or, GateOp.not} : Set GateOp) ∧ g.inputs.length ≤ 2
+
+theorem ori_key (g : Gate) (W : List BF) (S : BF → Prop)
+    (hop : g.op ∈ ({GateOp.and, GateOp.or, GateOp.not} : Set GateOp))
+    (hl : g.inputs.length ≤ 2) (hW : ∀ w ∈ W, ori w = zF ∨ S (ori w)) :
+    (ori (gv g W) = zF ∨ S (ori (gv g W))) ∨
+      ∃ k a b, S a ∧ S b ∧ ori (gv g W) = gF k a b := by
+  have hWz : ∀ a, (a ∈ W ∨ a = zF) → ori a = zF ∨ S (ori a) := by
+    rintro a (h | rfl)
+    · exact hW a h
+    · exact Or.inl ori_zero
+  rcases gate_form g W hop hl with h | h | ⟨a, ha, h⟩ | ⟨a, ha, h⟩ | ⟨k, a, b, hk, ha, hb, h⟩
+  · rw [h]; exact Or.inl (Or.inl ori_zero)
+  · rw [h]; exact Or.inl (Or.inl ori_true)
+  · rw [h]; exact Or.inl (hWz a ha)
+  · rw [h, ori_not]; exact Or.inl (hWz a ha)
+  · obtain ⟨k', hk'⟩ := ori_gate k hk a b
+    rw [h, hk']
+    rcases hWz a ha with ha1 | ha1
+    · rw [ha1]
+      rcases gF_zero_left k' (ori b) with e | e
+      · rw [e]; exact Or.inl (Or.inl rfl)
+      · rw [e]; exact Or.inl (hWz b hb)
+    rcases hWz b hb with hb1 | hb1
+    · rw [hb1]
+      rcases gF_zero_right k' (ori a) with e | e
+      · rw [e]; exact Or.inl (Or.inl rfl)
+      · rw [e]; exact Or.inl (Or.inr ha1)
+    exact Or.inr ⟨k', ori a, ori b, ha1, hb1, rfl⟩
+
+def graphTable (a : ℕ) (x : Fin 7 → Bool) : Bool := a.testBit (tableIndex x)
+
+def assignment (a : ℕ) (i : Fin 7) : Bool := a.testBit i.val
+
+theorem inputVector (x : Fin 7 → Bool) : x = ![x 0, x 1, x 2, x 3, x 4, x 5, x 6] := by
+  funext i
+  fin_cases i <;> rfl
+
+theorem equalSeven {f g : (Fin 7 → Bool) → Bool}
+    (h : ∀ a b c d e v w : Bool, f ![a, b, c, d, e, v, w] = g ![a, b, c, d, e, v, w]) : f = g := by
+  funext x
+  rw [inputVector x]
+  exact h (x 0) (x 1) (x 2) (x 3) (x 4) (x 5) (x 6)
+
+def isNot : GateOp → Bool
+  | .not => true
+  | _ => false
+
+theorem isNot_true (op : GateOp) : isNot op = true ↔ op = GateOp.not := by
+  cases op <;> simp [isNot]
+
+def countBinary : List Gate → ℕ
+  | [] => 0
+  | g :: gs => countBinary gs + if isNot g.op then 0 else 1
+
+theorem countBinary_le (gs : List Gate) : countBinary gs ≤ gs.length := by
+  induction gs with
+  | nil => rfl
+  | cons g gs ih =>
+    simp only [countBinary, List.length_cons]
+    split <;> omega
+
+theorem countBinary_lt (gs : List Gate) (h : ∃ g ∈ gs, g.op = GateOp.not) :
+    countBinary gs < gs.length := by
+  induction gs with
+  | nil => simp at h
+  | cons g gs ih =>
+    obtain ⟨a, ha, he⟩ := h
+    rcases List.mem_cons.1 ha with rfl | ha
+    · have hb := countBinary_le gs
+      simp [countBinary, he, isNot, Nat.lt_succ_of_le hb]
+    · have hb := ih ⟨a, ha, he⟩
+      simp only [countBinary, List.length_cons]
+      split <;> omega
+
+theorem not_key (g : Gate) (W : List BF) (S : BF → Prop) (hop : g.op = GateOp.not)
+    (hW : ∀ w ∈ W, ori w = zF ∨ S (ori w)) :
+    ori (gv g W) = zF ∨ S (ori (gv g W)) := by
+  obtain ⟨op, ins⟩ := g
+  change op = GateOp.not at hop
+  subst op
+  cases ins with
+  | nil => exact Or.inl ori_true
+  | cons i rest =>
+    have he : gv ⟨GateOp.not, i :: rest⟩ W = fun x => !(W.getD i zF) x := rfl
+    rw [he, ori_not]
+    rcases getD_mem W i with h | h
+    · exact hW _ h
+    · rw [h]; exact Or.inl ori_zero
+
+theorem trans_binary : ∀ (gs : List Gate) (W : List BF) (S : BF → Prop), GOK gs →
+    (∀ w ∈ W, ori w = zF ∨ S (ori w)) → ∀ o : ℕ,
+    ori ((wiresF gs W).getD o zF) = zF ∨
+      UC gF (fun _ => True) (countBinary gs) S (ori ((wiresF gs W).getD o zF))
+  | [], W, S, _, hw, o => by
+    rcases getD_mem W o with h | h
+    · exact hw _ h
+    · rw [wiresF, h]; exact Or.inl ori_zero
+  | g :: gs, W, S, hg, hw, o => by
+    have hg1 := hg g (by simp)
+    have hg2 : GOK gs := fun g' h => hg g' (by simp [h])
+    have free (h : ori (gv g W) = zF ∨ S (ori (gv g W))) :=
+      trans_binary gs (W ++ [gv g W]) S hg2 (by
+        intro w hm
+        rcases List.mem_append.1 hm with hm | hm
+        · exact hw w hm
+        · rw [List.mem_singleton.1 hm]; exact h) o
+    simp only [wiresF, countBinary]
+    by_cases hn : g.op = GateOp.not
+    · simpa [hn, isNot] using free (not_key g W S hn hw)
+    · rw [ite_eq_right (fun ht => hn ((isNot_true g.op).1 ht))]
+      rcases ori_key g W S hg1.1 hg1.2 hw with h | ⟨k, a, b, ha, hb, h⟩
+      · exact (free h).imp id (UC_le (Nat.le_succ _))
+      · have next := trans_binary gs (W ++ [gv g W]) (fun w => w = gF k a b ∨ S w) hg2 (by
+          intro w hm
+          rcases List.mem_append.1 hm with hm | hm
+          · exact (hw w hm).imp id Or.inr
+          · rw [List.mem_singleton.1 hm]; exact Or.inr (Or.inl h)) o
+        exact next.imp id (UC_gate k a b trivial ha hb)
+
+end AtlasThresholdFourKnown.Known
+
+namespace AtlasThresholdFourKnown.CircuitDual
+
+open PEqualNP.CircuitLowerBounds PEqualNP.MetaComplexity
+
+def existing (m : Nat) (i : Nat) : Bool := decide (i < m)
+
+def dualGate (m : Nat) (g : Gate) : Gate :=
+  match g.op with
+  | .and => if g.inputs.all (existing m) then ⟨.or, g.inputs⟩ else ⟨.and, []⟩
+  | .or => ⟨.and, g.inputs.filter (existing m)⟩
+  | .not =>
+      match g.inputs with
+      | [] => ⟨.or, []⟩
+      | i :: _ => if i < m then ⟨.not, [i]⟩ else ⟨.or, []⟩
+  | .mod _ | .maj => ⟨.or, []⟩
+
+def dualGates : Nat → List Gate → List Gate
+  | _, [] => []
+  | m, g :: gs => dualGate m g :: dualGates (m + 1) gs
+
+def dual (n : Nat) (c : Circuit) : Circuit := ⟨dualGates n c.gates, c.output⟩
+
+private theorem read_missing (w : List Bool) (i : Nat) (h : w.length ≤ i) :
+    w.getD i false = false := by
+  simp [List.getD_eq_getElem?_getD, List.getElem?_eq_none h]
+
+private theorem read_complement (w : List Bool) (i : Nat) (h : i < w.length) :
+    (w.map Bool.not).getD i false = !(w.getD i false) := by
+  simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h]
+
+private theorem and_dual (w : List Bool) (args : List Nat) :
+    (if args.all (existing w.length) then args.any (fun i => (w.map Bool.not).getD i false) else true) =
+      !(args.all fun i => w.getD i false) := by
+  induction args with
+  | nil => rfl
+  | cons i args ih =>
+    by_cases h : i < w.length
+    · have hi : existing w.length i = true := by simp [existing, h]
+      cases hasAll : args.all (existing w.length)
+      · simp only [hasAll, Bool.false_eq_true, ite_false] at ih
+        simp only [List.all_cons, hi, Bool.true_and, hasAll, Bool.false_eq_true, ite_false,
+          Bool.not_and, ← ih, Bool.or_true]
+      · simp only [hasAll, ite_true] at ih
+        simp only [List.all_cons, List.any_cons, hi, Bool.true_and, hasAll, ite_true,
+          Bool.not_and, read_complement w i h, ih]
+    · have hi : existing w.length i = false := by simp [existing, h]
+      simp only [List.all_cons, hi, Bool.false_and, Bool.false_eq_true, ite_false,
+        read_missing w i (Nat.le_of_not_lt h), Bool.not_false]
+
+private theorem or_dual (w : List Bool) (args : List Nat) :
+    (args.filter (existing w.length)).all (fun i => (w.map Bool.not).getD i false) =
+      !(args.any fun i => w.getD i false) := by
+  induction args with
+  | nil => rfl
+  | cons i args ih =>
+    by_cases h : i < w.length
+    · have hi : existing w.length i := by simpa [existing] using h
+      rw [List.filter_cons_of_pos hi]
+      simp only [List.all_cons, List.any_cons, read_complement w i h, Bool.not_or, ih]
+    · have hi : ¬ existing w.length i := by simpa [existing] using h
+      rw [List.filter_cons_of_neg hi]
+      simp only [List.any_cons, read_missing w i (Nat.le_of_not_lt h), Bool.false_or, ih]
+
+def gateValue (w : List Bool) (g : Gate) : Bool :=
+  g.op.eval (g.inputs.map fun i => w.getD i false)
+
+private theorem gate_dual (w : List Bool) (g : Gate)
+    (kind : g.op = .and ∨ g.op = .or ∨ g.op = .not) :
+    gateValue (w.map Bool.not) (dualGate w.length g) = !(gateValue w g) := by
+  rcases g with ⟨op, args⟩
+  change op = .and ∨ op = .or ∨ op = .not at kind
+  rcases kind with rfl | rfl | rfl
+  · have h := and_dual w args
+    cases allExisting : args.all (existing w.length) <;>
+      simpa [dualGate, gateValue, GateOp.eval, Function.comp_def, allExisting] using h
+  · simpa [dualGate, gateValue, GateOp.eval, Function.comp_def] using or_dual w args
+  · cases args with
+    | nil => rfl
+    | cons i rest =>
+      by_cases h : i < w.length
+      · simp [dualGate, gateValue, GateOp.eval, h]
+      · simp [dualGate, gateValue, GateOp.eval, h]
+
+def extend (w : List Bool) (g : Gate) : List Bool := w ++ [gateValue w g]
+
+private theorem fold_dual (gs : List Gate) (w : List Bool)
+    (allowed : ∀ g ∈ gs, g.op = .and ∨ g.op = .or ∨ g.op = .not) :
+    (dualGates w.length gs).foldl extend (w.map Bool.not) = (gs.foldl extend w).map Bool.not := by
+  induction gs generalizing w with
+  | nil => rfl
+  | cons g gs ih =>
+    have hstep : extend (w.map Bool.not) (dualGate w.length g) = (extend w g).map Bool.not := by
+      simp [extend, gate_dual w g (allowed g (by simp))]
+    have hlen : (extend w g).length = w.length + 1 := by simp [extend]
+    simp only [dualGates, List.foldl_cons]
+    rw [hstep, ← hlen]
+    exact ih _ (fun d hd => allowed d (List.mem_cons_of_mem _ hd))
+
+private theorem fold_length (gs : List Gate) (w : List Bool) :
+    (gs.foldl extend w).length = w.length + gs.length := by
+  induction gs generalizing w with
+  | nil => simp
+  | cons g gs ih =>
+    simp only [List.foldl_cons, ih, extend, List.length_append, List.length_cons, List.length_nil]
+    omega
+
+theorem wires_length (c : Circuit) (x : List Bool) : (c.wires x).length = x.length + c.size :=
+  fold_length c.gates x
+
+theorem output_in_bounds_of_true (c : Circuit) (x : List Bool) (h : c.eval x = true) :
+    c.output < x.length + c.size := by
+  by_contra hi
+  rw [← wires_length c x] at hi
+  change (c.wires x).getD c.output false = true at h
+  rw [read_missing (c.wires x) c.output (Nat.le_of_not_lt hi)] at h
+  cases h
+
+theorem eval_dual {n : Nat} (c : Circuit) (fan : FanInTwo c) (out : c.output < n + c.size)
+    (x : Fin n → Bool) :
+    (dual n c).eval (List.ofFn x) = !(c.eval (List.ofFn fun i => !(x i))) := by
+  have h := fold_dual c.gates (List.ofFn fun i => !(x i))
+    (fun g hg => by simpa only [Set.mem_insert_iff, Set.mem_singleton_iff] using (fan g hg).1)
+  simp only [List.length_ofFn, List.map_ofFn, Function.comp_def, Bool.not_not] at h
+  change ((dualGates n c.gates).foldl extend (List.ofFn x)).getD c.output false =
+    !((c.gates.foldl extend (List.ofFn fun i => !(x i))).getD c.output false)
+  rw [h]
+  apply read_complement
+  simpa [fold_length, Circuit.size] using out
+
+private theorem dualGates_length (m : Nat) (gs : List Gate) : (dualGates m gs).length = gs.length := by
+  induction gs generalizing m with
+  | nil => rfl
+  | cons g gs ih => simp [dualGates, ih]
+
+theorem dual_size (n : Nat) (c : Circuit) : (dual n c).size = c.size := dualGates_length n c.gates
+
+private theorem dualGate_arity (m : Nat) (g : Gate) : (dualGate m g).inputs.length ≤ g.inputs.length := by
+  rcases g with ⟨op,args⟩
+  cases op with
+  | and => cases h : args.all (existing m) <;> simp [dualGate, h]
+  | or => exact List.length_filter_le _ _
+  | not =>
+    cases args with
+    | nil => simp [dualGate]
+    | cons i args => by_cases hi : i < m <;> simp [dualGate, hi]
+  | mod | maj => simp [dualGate]
+
+private theorem dualGate_kind (m : Nat) (g : Gate) :
+    ((dualGate m g).op = .and ∨ (dualGate m g).op = .or ∨ (dualGate m g).op = .not) ∧
+    (g.op ≠ .not → (dualGate m g).op = .and ∨ (dualGate m g).op = .or) := by
+  rcases g with ⟨op,args⟩
+  cases op with
+  | and => cases h : args.all (existing m) <;> simp [dualGate, h]
+  | or => simp [dualGate]
+  | not =>
+    cases args with
+    | nil => simp [dualGate]
+    | cons i args => by_cases hi : i < m <;> simp [dualGate, hi]
+  | mod | maj => simp [dualGate]
+
+private theorem dualGates_preserve (P : Gate → Prop)
+    (transfer : ∀ m g, P g → P (dualGate m g)) (m : Nat) (gs : List Gate)
+    (allowed : ∀ g ∈ gs, P g) : ∀ g ∈ dualGates m gs, P g := by
+  induction gs generalizing m with
+  | nil => simp [dualGates]
+  | cons g gs ih =>
+    intro d hd
+    rcases List.mem_cons.mp hd with hd | hd
+    · exact hd ▸ transfer m g (allowed g (by simp))
+    · exact ih _ (fun e he => allowed e (List.mem_cons_of_mem _ he)) d hd
+
+theorem dual_fanInTwo (n : Nat) (c : Circuit) (h : FanInTwo c) : FanInTwo (dual n c) := by
+  apply dualGates_preserve _ _ _ _ h
+  intro m g hg
+  exact ⟨by simpa only [Set.mem_insert_iff, Set.mem_singleton_iff] using (dualGate_kind m g).1,
+    Nat.le_trans (dualGate_arity m g) hg.2⟩
+
+theorem dual_monotone2 (n : Nat) (c : Circuit) (h : Monotone2 c) : Monotone2 (dual n c) := by
+  apply dualGates_preserve _ _ _ _ h
+  intro m g hg
+  have hkind : g.op = .and ∨ g.op = .or := by simpa only [Set.mem_insert_iff, Set.mem_singleton_iff] using hg.1
+  have hnot : g.op ≠ .not := by rcases hkind with hkind | hkind <;> simp [hkind]
+  exact ⟨by simpa only [Set.mem_insert_iff, Set.mem_singleton_iff] using (dualGate_kind m g).2 hnot,
+    Nat.le_trans (dualGate_arity m g) hg.2⟩
+
+theorem monotone_fanInTwo (c : Circuit) (h : Monotone2 c) : FanInTwo c := by
+  intro g hg
+  obtain ⟨kind, arity⟩ := h g hg
+  simp only [Set.mem_insert_iff, Set.mem_singleton_iff] at kind ⊢
+  exact ⟨kind.elim Or.inl (fun e => Or.inr (Or.inl e)), arity⟩
+
+end AtlasThresholdFourKnown.CircuitDual
+
+
+
+
+namespace AtlasThresholdBinary
+
+open PEqualNP.CircuitLowerBounds PEqualNP.MetaComplexity
+open AtlasThresholdFourKnown.Known
+
+def atMostOne (x : Fin 4 → Bool) : Bool := decide ((List.ofFn x).count true ≤ 1)
+def threshold (invert : Bool) (x : Fin 4 → Bool) : Bool :=
+  if invert then atMostOne x else !(atMostOne x)
+
+def embed (i : Fin 4) : Fin 7 := i.castLE (by decide)
+def project (x : Fin 7 → Bool) : Fin 4 → Bool := fun i => x (embed i)
+def sources : List BF := List.ofFn (fun i : Fin 4 => var (embed i))
+def target (invert : Bool) : BF := fun x => threshold invert (project x)
+
+private theorem singles : ∀ invert : Bool, ∀ j : Fin 4,
+    ori (target invert) (singleInput (embed j)) = false := by decide +kernel
+
+private theorem pairs : ∀ invert : Bool, ∀ j k : Fin 4, j ≠ k →
+    ori (target invert) (pairInput (embed j) (embed k)) = true := by decide +kernel
+
+theorem seven_binary (invert : Bool) (C : Circuit) (legal : FanInTwo C)
+    (computes : ∀ x, C.eval (List.ofFn x) = threshold invert x) :
+    7 ≤ countBinary C.gates := by
+  have table : (wiresF C.gates sources).getD C.output zF = target invert := by
+    funext x
+    rw [target, ← computes (project x), ← getD_map_x, ← wires_eq]
+    simp only [Circuit.eval, Circuit.wires, sources, List.map_ofFn]
+    rfl
+  have evaluated := trans_binary C.gates sources (fun w => ∃ i : Fin 4, w = var (embed i))
+    legal (by
+      intro w member
+      obtain ⟨i, rfl⟩ := List.mem_ofFn.mp member
+      exact Or.inr ⟨i, ori_zp rfl⟩) C.output
+  rw [table] at evaluated
+  rcases evaluated with zero | derivation
+  · have active := pairs invert 0 1 (by decide)
+    rw [zero] at active
+    contradiction
+  · by_contra! small
+    have injective : Function.Injective embed := by decide +kernel
+    exact U4 embed injective (ori (target invert)) (singles invert) (pairs invert)
+      (UC_le (by omega) derivation)
+
+theorem lower_atMostOne (C : Circuit) (legal : FanInTwo C)
+    (computes : ∀ x, C.eval (List.ofFn x) = atMostOne x) : 8 ≤ C.size := by
+  have binary := seven_binary true C legal computes
+  obtain ⟨g, member, inverter⟩ := AtlasAntitone.exists_not_of_constant_drop C legal computes
+    (by decide +kernel) (by decide +kernel)
+  have extra := countBinary_lt C.gates ⟨g, member, inverter⟩
+  change 8 ≤ C.gates.length
+  omega
+
+theorem lower_positive (C : Circuit) (legal : FanInTwo C)
+    (computes : ∀ x, C.eval (List.ofFn x) = !(atMostOne x)) : 7 ≤ C.size := by
+  have binary := seven_binary false C legal computes
+  exact binary.trans (countBinary_le C.gates)
+
+open AtlasThresholdFourKnown.CircuitDual
+
+def atMostTwo (x : Fin 4 → Bool) : Bool := decide ((List.ofFn x).count true ≤ 2)
+
+private theorem opposite_tables : ∀ x : Fin 4 → Bool,
+    (!(atMostTwo (fun i => !(x i)))) = atMostOne x := by decide +kernel
+
+theorem lower_atMostTwo (C : Circuit) (legal : FanInTwo C)
+    (computes : ∀ x, C.eval (List.ofFn x) = atMostTwo x) : 8 ≤ C.size := by
+  have live : C.output < 4 + C.size := by
+    simpa using output_in_bounds_of_true C (List.ofFn (fun _ : Fin 4 => false))
+      ((computes _).trans (by decide +kernel))
+  have eq (x : Fin 4 → Bool) : (dual 4 C).eval (List.ofFn x) = atMostOne x := by
+    rw [eval_dual C legal live, computes, opposite_tables]
+  simpa only [dual_size] using lower_atMostOne (dual 4 C) (dual_fanInTwo 4 C legal) eq
+
+theorem lower_positive_dual (C : Circuit) (legal : FanInTwo C)
+    (computes : ∀ x, C.eval (List.ofFn x) = !(atMostTwo x)) : 7 ≤ C.size := by
+  have live : C.output < 4 + C.size := by
+    simpa using output_in_bounds_of_true C (List.ofFn (fun _ : Fin 4 => true))
+      ((computes _).trans (by decide +kernel))
+  have eq (x : Fin 4 → Bool) : (dual 4 C).eval (List.ofFn x) = !(atMostOne x) := by
+    rw [eval_dual C legal live, computes, ← opposite_tables x]
+  simpa only [dual_size] using lower_positive (dual 4 C) (dual_fanInTwo 4 C legal) eq
+
+end AtlasThresholdBinary
+
+namespace AtlasPositiveComplement
+
+open PEqualNP.CircuitLowerBounds PEqualNP.MetaComplexity
+
+private def negateOutput (n : Nat) (circuit : Circuit) : Circuit :=
+  ⟨circuit.gates ++ [⟨.not, [circuit.output]⟩], n + circuit.size⟩
+
+private theorem wires_length (circuit : Circuit) (input : List Bool) :
+    (circuit.wires input).length = input.length + circuit.size := by
+  unfold Circuit.wires Circuit.size
+  generalize circuit.gates = gates
+  induction gates generalizing input with
+  | nil => simp
+  | cons gate rest ih =>
+    simp only [List.foldl_cons, ih, List.length_append, List.length_cons, List.length_nil]
+    omega
+
+private theorem negateOutput_eval {n : Nat} (circuit : Circuit) (x : Fin n → Bool) :
+    (negateOutput n circuit).eval (List.ofFn x) = !(circuit.eval (List.ofFn x)) := by
+  have count : (circuit.wires (List.ofFn x)).length = n + circuit.size := by simp [wires_length]
+  simp only [Circuit.eval, Circuit.wires, negateOutput, List.foldl_append, List.foldl_cons,
+    List.foldl_nil, List.map_cons, List.map_nil, GateOp.eval, List.headD_cons]
+  change ((circuit.wires (List.ofFn x)) ++ [!(circuit.eval (List.ofFn x))]).getD
+    (n + circuit.size) false = !(circuit.eval (List.ofFn x))
+  rw [← count, List.getD_append_right _ _ _ _ (Nat.le_refl _), Nat.sub_self, List.getD_cons_zero]
+
+theorem addOutputNot {n s : Nat} {f : (Fin n → Bool) → Bool}
+    (fits : HasCircuitSize n f s) : HasCircuitSize n (fun x => !(f x)) (s + 1) := by
+  obtain ⟨circuit, fan, size, computes⟩ := fits
+  refine ⟨negateOutput n circuit, ?_, ?_, ?_⟩
+  · intro gate member
+    simp only [negateOutput, List.mem_append, List.mem_singleton] at member
+    rcases member with old | rfl
+    · exact fan gate old
+    · simp
+  · simpa [negateOutput, Circuit.size] using Nat.succ_le_succ size
+  · intro x
+    rw [negateOutput_eval, computes]
+
+theorem lowerFromComplement {n s k : Nat} {f : (Fin n → Bool) → Bool}
+    (complementLower : ∀ t, HasCircuitSize n (fun x => !(f x)) t → k + 1 ≤ t)
+    (fits : HasCircuitSize n f s) : k ≤ s := by
+  exact Nat.le_of_succ_le_succ (complementLower (s + 1) (addOutputNot fits))
+
+end AtlasPositiveComplement
+
+open PEqualNP.CircuitLowerBounds PEqualNP.MetaComplexity AtlasRestrictionCertificates
+
+
+
+private theorem fromAtMostTwo {mask : Nat} (projection : Fin 7 → Fin 4)
+    (same : ∀ x : Fin 4 → Bool, table mask (x ∘ projection) = AtlasThresholdBinary.atMostTwo x) :
+    Lower mask 8 := by
+  intro size small
+  have projected := AtlasEight.Restrict.yn projection (table mask) size small
+  rw [funext same] at projected
+  obtain ⟨circuit, fan, budget, computes⟩ := projected
+  exact (AtlasThresholdBinary.lower_atMostTwo circuit fan computes).trans budget
+
+private def mask0 : Nat := ((255 * 2 ^ 32 + 16777215) * 2 ^ 32 + 16777215) * 2 ^ 32 + 4294967295
+
+set_option maxRecDepth 20000 in
+set_option maxHeartbeats 6000000 in
+private theorem lower0 : Lower mask0 8 :=
+  fromAtMostTwo ![0, 0, 0, 0, 1, 2, 3] (by decide +kernel)
+
+private def mask1 : Nat := ((3342591 * 2 ^ 32 + 872415231) * 2 ^ 32 + 872415231) * 2 ^ 32 + 4294967295
+
+set_option maxRecDepth 20000 in
+set_option maxHeartbeats 6000000 in
+private theorem lower1 : Lower mask1 9 :=
+  single (child := mask0) 1 true 56 0 127
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) lower0
+
+private def mask2 : Nat := ((255 * 2 ^ 32 + 872415231) * 2 ^ 32 + 872415231) * 2 ^ 32 + 4294967295
+
+set_option maxRecDepth 20000 in
+set_option maxHeartbeats 6000000 in
+private theorem lower2 : Lower mask2 9 :=
+  single (child := mask0) 1 true 56 0 127
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) lower0
+
+private def mask3 : Nat := ((1114367 * 2 ^ 32 + 872415231) * 2 ^ 32 + 872415231) * 2 ^ 32 + 4294967295
+
+set_option maxRecDepth 20000 in
+set_option maxHeartbeats 6000000 in
+private theorem lower3 : Lower mask3 11 :=
+  both (childFalse := mask1) (childTrue := mask2)
+    0 112 0 127 0 127 (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) lower1 lower2
+
+private def mask4 : Nat := ((17895423 * 2 ^ 32 + 1073741823) * 2 ^ 32 + 1073741823) * 2 ^ 32 + 4294967295
+
+set_option maxRecDepth 20000 in
+set_option maxHeartbeats 6000000 in
+private theorem lower4 : Lower mask4 12 :=
+  single (child := mask3) 2 true 58 0 127
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) lower3
+
+def target (x : Fin 7 → Bool) : Bool := table (((4277071872 * 2 ^ 32 + 3221225472) * 2 ^ 32 + 3221225472) * 2 ^ 32 + 0) x
+
+
+set_option maxRecDepth 20000 in
+set_option maxHeartbeats 6000000 in
+private theorem opposite : ∀ x : Fin 7 → Bool,
+    Bool.not (target x) = table mask4 x := by
+  intro x
+  have encoded : (((4277071872 * 2 ^ 32 + 3221225472) * 2 ^ 32 + 3221225472) * 2 ^ 32 + 0) = (2 ^ 128 - 1 : Nat) ^^^ mask4 :=
+    by decide +kernel
+  have valid : tableIndex x < 128 := by
+    unfold tableIndex
+    calc
+      _ ≤ ∑ i : Fin 7, (2 : Nat) ^ (i : Nat) := by
+        apply Finset.sum_le_sum
+        intro i _
+        split <;> simp
+      _ < 128 := by decide +kernel
+  unfold target table
+  rw [encoded, Nat.testBit_xor, Nat.testBit_two_pow_sub_one, decide_eq_true_eq.mpr valid]
+  cases (mask4.testBit (tableIndex x)) <;> decide
+
+private theorem lowerOfOpposite : ∀ s, HasCircuitSize 7 target s → 11 ≤ s := by
+  intro s fits
+  apply AtlasPositiveComplement.lowerFromComplement (k := 11) ?_ fits
+  intro bound small
+  rw [funext opposite] at small
+  exact lower4 bound small
+
+
+private def circuit : Circuit := ⟨[⟨.and, [5, 6]⟩,
+    ⟨.and, [4, 7]⟩,
+    ⟨.or, [0, 1]⟩,
+    ⟨.and, [8, 9]⟩,
+    ⟨.or, [5, 6]⟩,
+    ⟨.and, [4, 11]⟩,
+    ⟨.and, [1, 12]⟩,
+    ⟨.or, [13, 7]⟩,
+    ⟨.and, [3, 14]⟩,
+    ⟨.and, [2, 15]⟩,
+    ⟨.or, [10, 16]⟩], 17⟩
+
+set_option maxRecDepth 20000 in
+set_option maxHeartbeats 6000000 in
+private theorem upper : HasCircuitSize 7 target 11 := by
+  refine ⟨circuit, ?_, by decide +kernel, ?_⟩
+  · simp [FanInTwo, circuit]
+  · decide +kernel
+
+theorem sizeBounds : HasCircuitSize 7 target 11 ∧ ∀ s, HasCircuitSize 7 target s → 11 ≤ s :=
+  ⟨upper, lowerOfOpposite⟩
+
+end PEqualNP.Outside.V_meta_103761__k11_aux
+
+theorem PEqualNP.Outside.V_meta_103761__k11 : PEqualNP.MetaComplexity.HasCircuitSize 7 (fun x : Fin 7 → Bool => (((4277071872 * 2 ^ 32 + 3221225472) * 2 ^ 32 + 3221225472) * 2 ^ 32 + 0 : ℕ).testBit (PEqualNP.MetaComplexity.tableIndex x)) 11 ∧
+  ∀ t : ℕ, PEqualNP.MetaComplexity.HasCircuitSize 7 (fun x : Fin 7 → Bool => (((4277071872 * 2 ^ 32 + 3221225472) * 2 ^ 32 + 3221225472) * 2 ^ 32 + 0 : ℕ).testBit (PEqualNP.MetaComplexity.tableIndex x)) t → 11 ≤ t := PEqualNP.Outside.V_meta_103761__k11_aux.sizeBounds
