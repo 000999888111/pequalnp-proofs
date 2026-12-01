@@ -213,24 +213,35 @@ export function checkHead(git, e, fetched, tip, names) {
 // and records it as landed by our commit (pnp-red's grant of OUR-COMMIT). The tree check before the push is unchanged. It runs only
 // with the switch LAND_OUR_COMMIT (the closing driver), else the run is a FAULT before anything is read.
 export const PULLS_CHUNK = 50;
-export function apiPullsMany(repo, auth) {
+// (PULLS-REREAD, 1 Dec; run 46596817779: 264 listed, three of the six calls answered HTTP 502, their 150 entries left out as 'the
+// head could not be read'; run 46589178381: one call, 50 entries) A CALL THAT FAILS IS READ AGAIN IN HALVES, at most PULLS_SPLITS
+// times deep (50, then 25, then 13 and 12), and after PULLS_FAILS_MAX failed calls in a run nothing is read again (an outage costs
+// what it cost before). The query, its fields and readBlobs' five comparisons are unchanged: an entry stands only on an answer the
+// host gave for it, and an entry no call answered is left out with the same reason as before. `post` is the suite's seam.
+export const PULLS_SPLITS = 2, PULLS_FAILS_MAX = 6;
+export function apiPullsMany(repo, auth, post) {
   const m = /^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)$/.exec(String(repo));
   if (!m) throw new Error('no plain repository name');
   return (list) => {
-    const got = {};
-    for (let i = 0; i < list.length; i += PULLS_CHUNK) {
-      const part = list.slice(i, i + PULLS_CHUNK);
+    const got = {}; let fails = 0;
+    const read = (part, depth) => {
       // every value spliced in is shape-checked by checkEntry: digits, 40-hex, an allowed path (no quote, no backslash)
       if (!part.every((e) => PR_RE.test(e.pr) && SHA_RE.test(e.head) && pathAllowed(e.path) && !/["\\]/.test(e.path))) throw new Error('no plain entry');
       const q = `query{repository(owner:"${m[1]}",name:"${m[2]}"){${part.map((e, k) => `p${k}:pullRequest(number:${e.pr}){state headRefOid files(first:2){totalCount nodes{path changeType}}} b${k}:object(expression:"${e.head}:${e.path}"){...on Blob{oid}}`).join(' ')}}}`;
       let data;
-      try {
+      if (post) data = post(q) || null; else try {
         const outp = execFileSync('curl', ['-sS', '--fail', '--max-time', '60', '-H', 'Accept: application/vnd.github+json', '-H', '@-', '--data-binary', JSON.stringify({ query: q }), 'https://api.github.com/graphql'], { input: `Authorization: Bearer ${auth}\n`, encoding: 'utf8', env: { PATH: '/usr/bin:/bin' }, maxBuffer: 8 << 20 });
         data = JSON.parse(outp).data?.repository;
       } catch { data = null; }
-      if (!data) continue;
+      if (!data) {
+        const again = ++fails <= PULLS_FAILS_MAX && depth < PULLS_SPLITS && part.length > 1;
+        stamp(`pulls read: a call for ${part.length} entries failed (${fails} failed in this run): ${again ? 'read again in halves' : 'not read again'}`);
+        if (again) { const h = Math.ceil(part.length / 2); read(part.slice(0, h), depth + 1); read(part.slice(h), depth + 1); }
+        return;
+      }
       part.forEach((e, k) => { const p = data[`p${k}`]; if (p) got[e.pr] = { state: p.state, head: p.headRefOid, files: p.files?.totalCount, path: p.files?.nodes?.[0]?.path, type: p.files?.nodes?.[0]?.changeType, blob: data[`b${k}`]?.oid ?? null }; });
-    }
+    };
+    for (let i = 0; i < list.length; i += PULLS_CHUNK) read(list.slice(i, i + PULLS_CHUNK), 0);
     return got;
   };
 }
