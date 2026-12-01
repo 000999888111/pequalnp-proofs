@@ -33,7 +33,7 @@
 // writes ONE tree for all heads and ONE merge commit instead of one merge-tree and one merge per head (buildOctopus);
 // 'chain' is all of the above, unchanged, kept as the fallback value of the same constant.
 import { execFileSync } from 'node:child_process';
-import { realpathSync, rmSync } from 'node:fs';
+import { realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
@@ -219,43 +219,59 @@ export const PULLS_CHUNK = 50;
 // what it cost before). The query, its fields and readBlobs' five comparisons are unchanged: an entry stands only on an answer the
 // host gave for it, and an entry no call answered is left out with the same reason as before. `post` is the suite's seam.
 export const PULLS_SPLITS = 2, PULLS_FAILS_MAX = 6;
-export function apiPullsMany(repo, auth, post) {
+// The split read itself, shared with CONTAIN's merged read: `ask(part)` answers the host's data or null (a failed call).
+export function readSplit(list, chunk, label, ask, take) {
+  let fails = 0;
+  const read = (part, depth) => {
+    const data = ask(part);
+    if (!data) {
+      const again = ++fails <= PULLS_FAILS_MAX && depth < PULLS_SPLITS && part.length > 1;
+      stamp(`${label}: a call for ${part.length} entries failed (${fails} failed in this run): ${again ? 'read again in halves' : 'not read again'}`);
+      if (again) { const h = Math.ceil(part.length / 2); read(part.slice(0, h), depth + 1); read(part.slice(h), depth + 1); }
+      return;
+    }
+    take(part, data);
+  };
+  for (let i = 0; i < list.length; i += chunk) read(list.slice(i, i + chunk), 0);
+}
+// (CONTAIN) `parents: true` asks, in the SAME query, each head commit's parents and the added blob's size: the head must be one
+// commit with one parent, and the size limit is read without fetching the file. Without it the query is the text it always was.
+export function apiPullsMany(repo, auth, post, { parents = false } = {}) {
   const m = /^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)$/.exec(String(repo));
   if (!m) throw new Error('no plain repository name');
   return (list) => {
-    const got = {}; let fails = 0;
-    const read = (part, depth) => {
+    const got = {};
+    readSplit(list, PULLS_CHUNK, 'pulls read', (part) => {
       // every value spliced in is shape-checked by checkEntry: digits, 40-hex, an allowed path (no quote, no backslash)
       if (!part.every((e) => PR_RE.test(e.pr) && SHA_RE.test(e.head) && pathAllowed(e.path) && !/["\\]/.test(e.path))) throw new Error('no plain entry');
-      const q = `query{repository(owner:"${m[1]}",name:"${m[2]}"){${part.map((e, k) => `p${k}:pullRequest(number:${e.pr}){state headRefOid files(first:2){totalCount nodes{path changeType}}} b${k}:object(expression:"${e.head}:${e.path}"){...on Blob{oid}}`).join(' ')}}}`;
-      let data;
-      if (post) data = post(q) || null; else try {
+      const q = `query{repository(owner:"${m[1]}",name:"${m[2]}"){${part.map((e, k) => `p${k}:pullRequest(number:${e.pr}){state headRefOid files(first:2){totalCount nodes{path changeType}}} b${k}:object(expression:"${e.head}:${e.path}"){...on Blob{oid${parents ? ' byteSize' : ''}}}${parents ? ` c${k}:object(oid:"${e.head}"){...on Commit{parents(first:2){totalCount nodes{oid}}}}` : ''}`).join(' ')}}}`;
+      if (post) return post(q) || null;
+      try {
         const outp = execFileSync('curl', ['-sS', '--fail', '--max-time', '60', '-H', 'Accept: application/vnd.github+json', '-H', '@-', '--data-binary', JSON.stringify({ query: q }), 'https://api.github.com/graphql'], { input: `Authorization: Bearer ${auth}\n`, encoding: 'utf8', env: { PATH: '/usr/bin:/bin' }, maxBuffer: 8 << 20 });
-        data = JSON.parse(outp).data?.repository;
-      } catch { data = null; }
-      if (!data) {
-        const again = ++fails <= PULLS_FAILS_MAX && depth < PULLS_SPLITS && part.length > 1;
-        stamp(`pulls read: a call for ${part.length} entries failed (${fails} failed in this run): ${again ? 'read again in halves' : 'not read again'}`);
-        if (again) { const h = Math.ceil(part.length / 2); read(part.slice(0, h), depth + 1); read(part.slice(h), depth + 1); }
-        return;
-      }
-      part.forEach((e, k) => { const p = data[`p${k}`]; if (p) got[e.pr] = { state: p.state, head: p.headRefOid, files: p.files?.totalCount, path: p.files?.nodes?.[0]?.path, type: p.files?.nodes?.[0]?.changeType, blob: data[`b${k}`]?.oid ?? null }; });
-    };
-    for (let i = 0; i < list.length; i += PULLS_CHUNK) read(list.slice(i, i + PULLS_CHUNK), 0);
+        return JSON.parse(outp).data?.repository || null;
+      } catch { return null; }
+    }, (part, data) => part.forEach((e, k) => {
+      const p = data[`p${k}`]; if (!p) return;
+      got[e.pr] = { state: p.state, head: p.headRefOid, files: p.files?.totalCount, path: p.files?.nodes?.[0]?.path, type: p.files?.nodes?.[0]?.changeType, blob: data[`b${k}`]?.oid ?? null };
+      if (parents) { const c = data[`c${k}`]?.parents; Object.assign(got[e.pr], { size: data[`b${k}`]?.byteSize ?? null, parentCount: c?.totalCount ?? null, parents: Array.isArray(c?.nodes) ? c.nodes.map((n) => n?.oid) : [] }); }
+    }));
     return got;
   };
+}
+// The five comparisons of one entry against its pulls read (blobs and contain); a failure is LeftOut with its fixed reason.
+export function pullVerdict(e, p) {
+  if (!p) out('the head could not be read');
+  if (p.state !== 'OPEN') out('the pull request is not open');
+  if (p.head !== e.head) out('the pull request head moved after the check');
+  if (p.files !== 1 || p.type !== 'ADDED' || p.path !== e.path) out('the pull request does not add exactly the listed file');
+  if (p.blob !== e.blob) out('the added file is not the listed content');
 }
 // The verdict of each entry from the pulls read, and its file fetched by hash: { pr: { ours } | { why } }; one fixed reason each.
 export function readBlobs(git, list, pulls) {
   const own = {}, want = [];
   for (const e of list) {
-    const p = pulls[e.pr];
     try {
-      if (!p) out('the head could not be read');
-      if (p.state !== 'OPEN') out('the pull request is not open');
-      if (p.head !== e.head) out('the pull request head moved after the check');
-      if (p.files !== 1 || p.type !== 'ADDED' || p.path !== e.path) out('the pull request does not add exactly the listed file');
-      if (p.blob !== e.blob) out('the added file is not the listed content');
+      pullVerdict(e, pulls[e.pr]);
       want.push(e); own[e.pr] = { ours: 'by our commit, from the file bytes' };
     } catch (err) { if (!(err instanceof LeftOut)) throw err; own[e.pr] = { why: err.message }; }
   }
@@ -363,6 +379,13 @@ export function buildOctopus(git, list, heads, tip0, names, memo, dir) {
     }
     own[e.pr] = memo.own.get(key);
   }
+  const { results, landed } = judgeOnTip(git, list, own, tip0);
+  if (!landed.length) return { tip: tip0, results };
+  return buildOctopusCommits(git, own, landed, tip0, dir, results);
+}
+// Every rule that reads main's TIP (and the list's collisions), for verdicts `own` ({ why } | { parent?, ours? }) computed once a
+// run: shared by the octopus and CONTAIN. Returns the per-entry results and the entries that land, in the list's order.
+export function judgeOnTip(git, list, own, tip0) {
   const twice = (e) => list.some((x) => x !== e && (x.pr === e.pr || x.path === e.path)) ? 'the list names this path or pull request twice'
     : list.some((x) => x !== e && sameStep(x, e)) ? 'the list names this step twice' : null;
   const ok = list.filter((e) => !own[e.pr].why && !twice(e));
@@ -393,7 +416,9 @@ export function buildOctopus(git, list, heads, tip0, names, memo, dir) {
       results.push({ pr: e.pr, landed: false, why: err.message });
     }
   }
-  if (!landed.length) return { tip: tip0, results };
+  return { results, landed };
+}
+function buildOctopusCommits(git, own, landed, tip0, dir, results) {
   const ours = landed.filter((e) => own[e.pr].ours), merged = landed.filter((e) => !own[e.pr].ours);
   const idx = { GIT_INDEX_FILE: join(resolve(dir), 'land-index') };
   const fileLine = (e) => `:000000 100644 ${'0'.repeat(40)} ${e.blob} A\t${e.path}`;
@@ -418,6 +443,13 @@ export function buildOctopus(git, list, heads, tip0, names, memo, dir) {
   const got = git(['diff-tree', '-r', '--no-renames', '--raw', '--full-index', `${tip0}^{tree}`, `${tip}^{tree}`]).split('\n').filter(Boolean).sort();
   if (JSON.stringify(landed.map(fileLine).sort()) !== JSON.stringify(got)) throw new Error('the new main differs from the old by more than the landed files: nothing is pushed');
   return { tip, results };
+}
+
+// THE WHOLE-COMMIT GUARD's comparison: the new tip's tree against the old tip's is exactly `entries`' files, each as listed.
+export function landedDiffOk(git, tip0, tip, entries) {
+  const want = entries.map((e) => `:000000 100644 ${'0'.repeat(40)} ${e.blob} A\t${e.path}`).sort();
+  const got = git(['diff-tree', '-r', '--no-renames', '--raw', '--full-index', `${tip0}^{tree}`, `${tip}^{tree}`]).split('\n').filter(Boolean).sort();
+  return JSON.stringify(want) === JSON.stringify(got);
 }
 
 // Before the push a head is only 'in the chain'; 'landed' is said only after the push went through (red team, 20:46Z).
@@ -592,8 +624,28 @@ export function remoteRejected(out) {
   const [flag, , summary = ''] = line.split('\t');
   return flag === '!' && summary.trim().startsWith('[remote rejected]');
 }
+// The bare store, partial (the light fetch): origin promises the files main's history names; no default filter is set, so a
+// head's fetch is whole.
+export function openStore(dir, auth, remote) {
+  const git = gitIn(dir, auth);
+  git(['init', '-q', '--bare', '.']);
+  git(['remote', 'add', 'origin', remote]);
+  for (const [k, v] of [['core.repositoryformatversion', '1'], ['extensions.partialClone', 'origin'], ['remote.origin.promisor', 'true']]) git(['config', k, v]);
+  return git;
+}
+// (30 Nov 00:2xZ) main's first fetch into the empty store is the whole repository (80,000+ files): the default 120 s
+// limit killed trial five at exactly 120 s ('spawnSync git ETIMEDOUT'), with fifty heads chosen and none read yet. Ten minutes,
+// inside the job's own limit; a later fetch of main (a retry) is small.
+// (LAND-FAST) Commits only (tree:0: 10 s measured against 319 s), then the tip's own tree, whole; no tree is a FAULT.
+export function fetchMainOf(git) {
+  git(['fetch', '-q', '--no-tags', '--no-recurse-submodules', '--filter=tree:0', 'origin', '+refs/heads/main:refs/land/main'], { timeout: 600000 });
+  const tip = git(['rev-parse', 'refs/land/main']);
+  if (!fetchTrees(git, [tip], 120000)) throw new Error("main's tree could not be fetched: nothing landed");
+  return tip;
+}
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-export function run({ dir, remote, listJson, extraNames, auth, parentsOf, parentsOfMany, pullsOfMany, log = console.log, beforePush = () => {}, maxTries = MAX_TRIES, totalMs = TOTAL_MS, waitMs = () => 500 + Math.floor(Math.random() * 2500), retryRemoteRejected = RETRY_REMOTE_REJECTED_IF_MAIN_MOVED, shape = SHAPE, testTamper, ourCommit: allowOurs = OUR_COMMIT }) {
+export function run({ dir, remote, listJson, extraNames, auth, parentsOf, parentsOfMany, pullsOfMany, log = console.log, beforePush = () => {}, maxTries = MAX_TRIES, totalMs = TOTAL_MS, waitMs = () => 500 + Math.floor(Math.random() * 2500), retryRemoteRejected = RETRY_REMOTE_REJECTED_IF_MAIN_MOVED, shape = SHAPE, testTamper, ourCommit: allowOurs = OUR_COMMIT, repo, host }) {
+  if (shape === CONTAIN) return runContain({ dir, remote, listJson, extraNames, auth, repo, host, log, beforePush, maxTries, totalMs, waitMs });
   if (!SHAPES.includes(shape)) throw new Error('no such shape of landing');
   ourCommit = (allowOurs === true && process.env.LAND_TEST_FILE_TRANSPORT === '1') || ourCommitSwitch() ? true : OUR_COMMIT;   // the suite, or the switch
   const list = parseList(listJson);
@@ -601,22 +653,8 @@ export function run({ dir, remote, listJson, extraNames, auth, parentsOf, parent
   const memo = shape === 'chain' ? undefined : { fetched: new Map(), own: new Map() };
   if (shape === 'blobs' && !ourCommit) throw new Error('the blobs shape lands by our commit only: it needs the switch LAND_OUR_COMMIT');
   const names = reserved(extraNames);
-  const git = gitIn(dir, auth);
-  git(['init', '-q', '--bare', '.']);
-  git(['remote', 'add', 'origin', remote]);
-  // A partial store (the light fetch): origin promises the files main's history names; no default filter is set, so a
-  // head's fetch is whole.
-  for (const [k, v] of [['core.repositoryformatversion', '1'], ['extensions.partialClone', 'origin'], ['remote.origin.promisor', 'true']]) git(['config', k, v]);
-  // (30 Nov 00:2xZ) main's first fetch into the empty store is the whole repository (80,000+ files): the default 120 s
-  // limit killed trial five at exactly 120 s ('spawnSync git ETIMEDOUT'), with fifty heads chosen and none read yet. Ten minutes,
-  // inside the job's own limit; a later fetch of main (a retry) is small.
-  // (LAND-FAST) Commits only (tree:0: 10 s measured against 319 s), then the tip's own tree, whole; no tree is a FAULT.
-  const fetchMain = () => {
-    git(['fetch', '-q', '--no-tags', '--no-recurse-submodules', '--filter=tree:0', 'origin', '+refs/heads/main:refs/land/main'], { timeout: 600000 });
-    const tip = git(['rev-parse', 'refs/land/main']);
-    if (!fetchTrees(git, [tip], 120000)) throw new Error("main's tree could not be fetched: nothing landed");
-    return tip;
-  };
+  const git = openStore(dir, auth, remote);
+  const fetchMain = () => fetchMainOf(git);
   T0 = Date.now(); stamp(`run: ${list.length} entries, shape ${shape}`);
   let tip0 = fetchMain();
   stamp(`main fetched as commits, and its tip tree (${tip0.slice(0, 10)})`);
@@ -654,11 +692,7 @@ export function run({ dir, remote, listJson, extraNames, auth, parentsOf, parent
     if (testTamper && process.env.LAND_TEST_FILE_TRANSPORT === '1') { const t = testTamper({ git, tip0, tip }); if (t) tip = t; }
     // THE WHOLE-COMMIT GUARD, in run() for both shapes, on the very commit to be pushed: new tip vs old tip is exactly the
     // landed rows' files (each listed path with its listed blob), or nothing is pushed.
-    if (results.some((r) => r.landed)) {
-      const want = results.filter((r) => r.landed).map((r) => list.find((e) => e.pr === r.pr)).map((e) => `:000000 100644 ${'0'.repeat(40)} ${e.blob} A\t${e.path}`).sort();
-      const got = git(['diff-tree', '-r', '--no-renames', '--raw', '--full-index', `${tip0}^{tree}`, `${tip}^{tree}`]).split('\n').filter(Boolean).sort();
-      if (JSON.stringify(want) !== JSON.stringify(got)) throw refused('the new main differs from the old by more than the landed files: nothing is pushed');
-    }
+    if (results.some((r) => r.landed) && !landedDiffOk(git, tip0, tip, results.filter((r) => r.landed).map((r) => list.find((e) => e.pr === r.pr)))) throw refused('the new main differs from the old by more than the landed files: nothing is pushed');
     // Each entry's line is printed BEFORE the push, so a refused push still shows what was judged (rehearsal 1).
     stamp(`attempt ${attempt}: built and checked`);
     log(report(results));
@@ -681,6 +715,145 @@ export function run({ dir, remote, listJson, extraNames, auth, parentsOf, parent
   }
 }
 
+// CONTAIN (1 Dec, drain-eng; Lior: full force toward 150+ pull requests a minute). Like 'blobs', NO HEAD IS FETCHED WHOLE and the run
+// is off unless the repository variable LAND_SHAPE says 'contain' (it is not in SHAPES: the default shape and its constants stand).
+// Unlike 'blobs', the heads ARE parents of the landing commit, so the host marks each pull request merged by containment, as the
+// octopus does, and nothing is closed. It is independent of LAND_OUR_COMMIT: a refused commit text leaves the entry out.
+//  1. ONE pulls read (apiPullsMany with parents: the five comparisons of 'blobs', plus the head's parents and the blob's size):
+//     the head must be ONE commit with ONE parent, the file within the limit.
+//  2. The surviving head COMMITS alone, in one fetch (tree:0, depth 1, no "have"; no tree, no file): each raw commit passes
+//     checkCommitText, and its one parent is the parent the host named. Done once a run, as the pulls read.
+//  3. Every tip rule of the octopus (judgeOnTip: the list's collisions, the parent on main, the path on main, a clash, the cap).
+//  4. The tree and the commit are WRITTEN BY THE HOST (git data API, the App token): the tip's tree plus the listed blobs, and one
+//     commit "Land N proofs" with parents [tip, ...heads in the list's order, once each]. No head content is fetched for it.
+//  5. THE WHOLE-COMMIT GUARD, kept: the new commit is fetched with its trees (no files) and must be exactly our tree and parents,
+//     and its tree against the tip's exactly the landed files (landedDiffOk), else nothing is pushed.
+//  6. The ONE write to a ref: main moved forward to the new commit, never forced. A refusal while main MOVED (read back) is a retry
+//     from step 3 on the new tip, inside MAX_TRIES and TOTAL_MS with the same random wait; main still is a FAULT.
+//  7. Then the merged marks are read (GraphQL, 100 a call, split on a failed call) for at most CONTAIN_MERGED_MS, and stamped.
+// Every call to the host goes through containCall's allow-list, refused before it is sent.
+export const CONTAIN = 'contain', CONTAIN_MERGED_MS = 60000, MERGED_CHUNK = 100;
+// GraphQL text outside its string literals (the only spliced values are quoted paths and shas): no mutation is ever sent.
+const isQuery = (q) => typeof q === 'string' && q.startsWith('query{') && !/mutation|subscription/i.test(q.replace(/"[^"]*"/g, '""'));
+export function containCall(repo, host) {
+  if (!/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(String(repo))) throw new Error('no plain repository name');
+  const r = `/repos/${repo}/git/`;
+  return (method, path, body) => {
+    const ok = (method === 'POST' && path === '/graphql' && isQuery(body?.query))
+      || (method === 'GET' && (path === `${r}ref/heads/main` || (path.startsWith(`${r}commits/`) && SHA_RE.test(path.slice(r.length + 8)))))
+      || (method === 'POST' && (path === `${r}trees` || path === `${r}commits`))
+      || (method === 'PATCH' && path === `${r}refs/heads/main` && body?.force === false && Object.keys(body).length === 2 && SHA_RE.test(body.sha ?? ''));
+    if (!ok) throw new Error(`the contain shape refuses the call ${String(method)} ${String(path)}: nothing sent`);
+    const a = host(method, path, body);
+    return { status: Number(a?.status) || 0, json: a?.json ?? null };
+  };
+}
+// The host as curl, the token on curl's standard input (-H @-), never on its command line; the body in a file of the store.
+export function apiHost(auth, dir) {
+  return (method, path, body) => {
+    const file = join(resolve(dir), 'api-body.json');
+    const args = ['-sS', '--max-time', '60', '-X', method, '-H', 'Accept: application/vnd.github+json', '-H', 'X-GitHub-Api-Version: 2022-11-28', '-H', '@-', '-w', '\n%{http_code}'];
+    try {
+      if (body !== undefined) { writeFileSync(file, JSON.stringify(body)); args.push('-H', 'Content-Type: application/json', '--data-binary', `@${file}`); }
+      const o = execFileSync('curl', [...args, `https://api.github.com${path}`], { input: `Authorization: Bearer ${auth}\n`, encoding: 'utf8', env: { PATH: '/usr/bin:/bin' }, maxBuffer: 16 << 20 });
+      const cut = o.lastIndexOf('\n'); let json = null;
+      try { json = JSON.parse(o.slice(0, cut)); } catch { /* no body read */ }
+      return { status: Number(o.slice(cut + 1)), json };
+    } catch { return { status: 0, json: null }; } finally { rmSync(file, { force: true }); }
+  };
+}
+const commitHead = (raw) => { const h = raw.slice(0, raw.indexOf('\n\n')); return { tree: /^tree ([0-9a-f]{40})$/m.exec(h)?.[1], parents: [...h.matchAll(/^parent ([0-9a-f]{40})$/gm)].map((x) => x[1]) }; };
+export function runContain({ dir, remote, listJson, extraNames, auth, repo, host, log = console.log, beforePush = () => {}, maxTries = MAX_TRIES, totalMs = TOTAL_MS, waitMs = () => 500 + Math.floor(Math.random() * 2500), mergedMs = CONTAIN_MERGED_MS, pollMs = 2000 }) {
+  const list = parseList(listJson);
+  const names = reserved(extraNames);
+  const call = containCall(repo, host ?? apiHost(auth, dir));
+  const [owner, name] = String(repo).split('/'), r = `/repos/${repo}/git/`;
+  const graph = (q) => { const a = call('POST', '/graphql', { query: q }); return a.status === 200 ? a.json?.data?.repository || null : null; };
+  const git = openStore(dir, auth, remote);
+  T0 = Date.now(); stamp(`run: ${list.length} entries, shape ${CONTAIN}`);
+  let tip0 = fetchMainOf(git);
+  stamp(`main fetched as commits, and its tip tree (${tip0.slice(0, 10)})`);
+  // 1. ONCE a run: the pulls read.
+  const pulls = apiPullsMany(repo, auth, graph, { parents: true })(list);
+  const own = {};
+  const judge = (e, f) => { if (own[e.pr]?.why) return; try { f(); } catch (err) { if (!(err instanceof LeftOut)) throw err; own[e.pr] = { why: err.message }; } };
+  for (const e of list) judge(e, () => {
+    const p = pulls[e.pr];
+    pullVerdict(e, p);
+    if (p.parentCount !== 1 || p.parents.length !== 1 || !SHA_RE.test(p.parents[0] ?? '')) out('the head is not one commit with one parent');
+    if (!(Number.isInteger(p.size) && p.size <= MAX_BYTES)) out('the added file is larger than the limit');
+    own[e.pr] = { parent: p.parents[0] };
+  });
+  // 2. ONCE a run: the head commits alone (a head the store already holds is a commit of main and is not fetched).
+  const want = [...new Set(list.filter((e) => !own[e.pr].why).map((e) => e.head))].filter((h) => !git.ok(['cat-file', '-e', h]));
+  const get = (hs, timeout) => hs.length === 0 || git.ok(['-c', 'protocol.version=2', '-c', 'fetch.negotiationAlgorithm=noop', 'fetch', '-q', '--no-tags', '--no-recurse-submodules', '--filter=tree:0', '--depth=1', '--no-write-fetch-head', 'origin', ...hs], { timeout });
+  if (!get(want, 30000 + 200 * want.length)) for (const h of want) get([h], 30000);
+  for (const e of list) judge(e, () => {
+    if (!git.ok(['cat-file', '-e', `${e.head}^{commit}`])) out('the head could not be read');
+    const raw = git(['cat-file', 'commit', e.head]);
+    checkCommitText(raw, names);   // a refused message (OwnMessage) is a LeftOut too: the entry is left out, never rewritten here
+    if (commitHead(raw).parents.join() !== own[e.pr].parent) out('the head is not one commit whose parent is on main');
+  });
+  stamp(`contain: ${list.filter((e) => !own[e.pr].why).length} of ${list.length} entries read, ${want.length} head commits fetched`);
+  const began = Date.now();
+  for (let attempt = 1; ; attempt++) {
+    if (attempt > 1) tip0 = fetchMainOf(git);
+    // 3. the tip rules, every attempt
+    const { results, landed } = judgeOnTip(git, list, own, tip0);
+    const refused = (msg) => { const e = new Error(msg); e.results = results.map((x) => ({ pr: x.pr, landed: false, why: x.landed ? `the push was refused: ${msg}` : x.why })); return e; };
+    log(report(results));
+    if (!landed.length) { log(`attempt ${attempt}: tip ${tip0.slice(0, 10)}: nothing in the chain`); log('nothing to land: no push'); return results; }
+    // 4. the host writes the tree and the commit
+    const heads = [...new Set(landed.map((e) => e.head))];
+    const t = call('POST', `${r}trees`, { base_tree: git(['rev-parse', `${tip0}^{tree}`]), tree: landed.map((e) => ({ path: e.path, mode: '100644', type: 'blob', sha: e.blob })) });
+    const tree = t.json?.sha;
+    if (t.status !== 201 || !SHA_RE.test(tree ?? '')) throw refused(`the host did not write the tree (answer ${t.status}): nothing landed`);
+    // (CONTAIN-IDENT, pnp-red's one change) author and committer are OUR identity, IDENT's (the one the driver's own-guard counts as ours),
+    // sent on the write and checked on the commit read back below; never the App's default and never a contributor's
+    const who = { name: IDENT.GIT_AUTHOR_NAME, email: IDENT.GIT_AUTHOR_EMAIL };
+    const c = call('POST', `${r}commits`, { message: `Land ${landed.length} proofs`, tree, parents: [tip0, ...heads], author: who, committer: who });
+    const tip = c.json?.sha;
+    if (c.status !== 201 || !SHA_RE.test(tip ?? '')) throw refused(`the host did not write the commit (answer ${c.status}): nothing landed`);
+    // 5. the guard, on the very commit the ref will name
+    if (!git.ok(['fetch', '-q', '--no-tags', '--no-recurse-submodules', '--filter=blob:none', '--depth=1', '--no-write-fetch-head', 'origin', tip], { timeout: 120000 })) throw refused('the new commit could not be read back: nothing is pushed');
+    const got = commitHead(git(['cat-file', 'commit', tip]));
+    if (got.tree !== tree || got.parents.join() !== [tip0, ...heads].join()) throw refused('the new commit is not our tree on our parents: nothing is pushed');
+    const raw = git(['cat-file', 'commit', tip]), mine = `${IDENT.GIT_AUTHOR_NAME} <${IDENT.GIT_AUTHOR_EMAIL}>`;
+    const ident = (field) => (new RegExp(`^${field} (.*) \\d+ [+-]\\d{4}$`, 'm').exec(raw.split('\n\n')[0]) || [])[1];
+    if (ident('author') !== mine || ident('committer') !== mine) throw refused('the new commit is not by our identity: nothing is pushed');
+    if (!landedDiffOk(git, tip0, tip, landed)) throw refused('the new main differs from the old by more than the landed files: nothing is pushed');
+    stamp(`attempt ${attempt}: built and checked`);
+    beforePush(attempt);
+    // 6. the one write to a ref; a refusal is judged by main READ BACK, never by the answer's text
+    const u = call('PATCH', `${r}refs/heads/main`, { sha: tip, force: false });
+    let st = u.status === 200 && u.json?.object?.sha === tip ? 'pushed' : null;
+    if (!st) { const now = call('GET', `${r}ref/heads/main`); const sha = now.status === 200 ? now.json?.object?.sha ?? '' : ''; st = sha === tip ? 'pushed' : SHA_RE.test(sha) ? (sha !== tip0 ? 'moved' : 'still') : 'unread'; }
+    stamp(`attempt ${attempt}: ref update answered ${u.status}`);
+    log(`attempt ${attempt}: tip ${tip0.slice(0, 10)}: ${st === 'pushed' ? 'pushed' : st === 'moved' ? 'refused, not a fast-forward' : 'refused, another kind'}`);
+    if (st === 'pushed') {
+      log('pushed: these heads are on main'); log(report(results.filter((x) => x.landed), true));
+      // 7. the host's merged marks, read (never written); a pull request not read merged is a stamp line, never a changed verdict
+      const prs = [...new Set(landed.map((e) => e.pr))], t0 = Date.now(); let left = prs;
+      for (;;) {
+        const merged = new Set();
+        readSplit(left, MERGED_CHUNK, 'merged read', (part) => graph(`query{repository(owner:"${owner}",name:"${name}"){${part.map((n, k) => `p${k}:pullRequest(number:${n}){merged}`).join(' ')}}}`),
+          (part, data) => part.forEach((n, k) => { if (data[`p${k}`]?.merged === true) merged.add(n); }));
+        left = left.filter((n) => !merged.has(n));
+        if (!left.length || Date.now() - t0 >= mergedMs) break;
+        pause(Math.min(pollMs, Math.max(0, mergedMs - (Date.now() - t0))));
+      }
+      const secs = ((Date.now() - t0) / 1000).toFixed(1);
+      log(`contain: ${prs.length - left.length} of ${prs.length} landed pull requests read merged after ${secs} s`);
+      for (const n of left) log(`contain: #${n} not read merged after ${secs} s`);
+      return results;
+    }
+    if (st === 'still') throw refused('the ref update was refused and main did not move: nothing landed, nothing forced');
+    if (st === 'unread') throw refused('the ref update was not confirmed and main could not be read back: nothing is said landed, nothing forced');
+    if (attempt >= maxTries || Date.now() - began >= totalMs) throw refused(`the ref update was refused while main moved ${attempt} times: nothing landed, nothing forced`);
+    pause(waitMs());
+  }
+}
+
 // Run as a script, by REAL path (2026-11-26): the text comparison skipped run() silently when called through a
 // symlinked path; now both sides are resolved, and a call naming this file that still is not main is a FAULT.
 const ranAsScript = (url, argv1) => { if (!argv1) return false; try { return realpathSync(fileURLToPath(url)) === realpathSync(argv1); } catch { return false; } };
@@ -690,7 +863,7 @@ if (!ranAsScript(import.meta.url, process.argv[1]) && /(^|[\/\\])land-by-push\.m
 }
 if (ranAsScript(import.meta.url, process.argv[1])) {
   try {
-    run({ dir: process.env.LAND_DIR, remote: process.env.LAND_REMOTE, listJson: process.env.LAND_LIST, extraNames: process.env.LAND_RESERVED_NAMES, auth: process.env.LAND_TOKEN, parentsOf: apiParents(process.env.GITHUB_REPOSITORY, process.env.LAND_TOKEN), parentsOfMany: apiParentsMany(process.env.GITHUB_REPOSITORY, process.env.LAND_TOKEN), pullsOfMany: apiPullsMany(process.env.GITHUB_REPOSITORY, process.env.LAND_TOKEN), shape: process.env.LAND_SHAPE === 'blobs' ? 'blobs' : SHAPE });
+    run({ dir: process.env.LAND_DIR, remote: process.env.LAND_REMOTE, listJson: process.env.LAND_LIST, extraNames: process.env.LAND_RESERVED_NAMES, auth: process.env.LAND_TOKEN, parentsOf: apiParents(process.env.GITHUB_REPOSITORY, process.env.LAND_TOKEN), parentsOfMany: apiParentsMany(process.env.GITHUB_REPOSITORY, process.env.LAND_TOKEN), pullsOfMany: apiPullsMany(process.env.GITHUB_REPOSITORY, process.env.LAND_TOKEN), repo: process.env.GITHUB_REPOSITORY, shape: ['blobs', CONTAIN].includes(process.env.LAND_SHAPE) ? process.env.LAND_SHAPE : SHAPE });
     console.log('LAND OK');   // the fixed last line the workflow requires (2026-11-26): silence is never a pass
   } catch (err) {
     console.log(`FAULT: ${String(err.message).replace(/[^A-Za-z0-9 .,:;'()#_-]/g, '?').slice(0, 300)}`);
