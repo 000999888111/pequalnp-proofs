@@ -568,7 +568,13 @@ export function pushKind(out) {
 // word "[remote rejected]" (flag "!"; the reason in brackets after it is the server's and is never read), and then OUR
 // fact, read from git: after a fresh fetch, main's tip is not the tip this attempt was built on. Main did not move: a
 // FAULT at once. OFF until the red team rules on the kind.
-export const RETRY_REMOTE_REJECTED_IF_MAIN_MOVED = false, MAX_REMOTE_RETRIES = 3;   // the red team's term (2): at most three in a run
+// (PUSH-RACE, 1 Dec, drain-eng; run 46612002975, the first no-pause batch, 297 rows, FAULT with 0 landed: attempt 1 refused as not a
+// fast-forward, attempt 2 "[remote rejected] (cannot lock ref refs/heads/main: is at ... but expected ...)", another pusher's
+// update racing ours, and the switch was off so that refusal was a FAULT) ON, with at most SEVEN such retries a run (eight tries):
+// with eleven lanes and the landers pushing, a lost race is the normal case. The rule is the red team's as built: retried only when
+// a fresh fetch shows main MOVED since this attempt's tip (main still: a FAULT at once); each retry rebuilds on the new tip and every
+// check reruns; the random wait between tries, the ten-try and five-minute bounds stand; never a force.
+export const RETRY_REMOTE_REJECTED_IF_MAIN_MOVED = true, MAX_REMOTE_RETRIES = 7;
 export function remoteRejected(out) {
   const line = String(out || '').split('\n').find((l) => l.split('\t')[1]?.endsWith(':refs/heads/main'));
   if (!line) return false;

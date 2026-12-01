@@ -134,7 +134,7 @@ test('a refusal of another kind (a hook): the line of each entry is printed, one
   writeFileSync(join(w.remote, 'hooks', 'pre-receive'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
   const lines = []; const dir = mkdtempSync(join(w.root, 'store-'));
   const parentsOf = (sha) => g(w.root, ['--git-dir', w.remote, 'rev-list', '--parents', '-n', '1', sha]).split(' ').slice(1);
-  assert.throws(() => run({ dir, remote: w.remote, listJson: JSON.stringify([e, bad]), parentsOf, log: (s) => lines.push(s), waitMs: () => 0 }), /refused, not as a fast-forward/);
+  assert.throws(() => run({ dir, remote: w.remote, listJson: JSON.stringify([e, bad]), parentsOf, log: (s) => lines.push(s), waitMs: () => 0 }), /refused by the remote and main did not move/);   // (PUSH-RACE) main still: a FAULT at once
   const text = lines.join('\n');
   assert.match(text, new RegExp(`in the chain #${e.pr}\nleft out #${bad.pr}: the added file is not the listed content\nattempt 1: tip [0-9a-f]{10}: refused, another kind`));
   assert.equal((text.match(/^attempt \d+: tip /gm) || []).length, 1);   // one attempt (its kind line is data beside it)
@@ -166,14 +166,14 @@ test('main moved three times under the push: three fast-forward refusals, then i
 
 test('main moving at every try: at most MAX_TRIES attempts, then a FAULT; nothing landed, nothing forced', () => {
   const w = world(); const e = pr(w, add()); let tips = [];
-  assert.throws(() => land(w, [e], undefined, { beforePush: mover(w, 99, () => tips.push(g(w.root, ['--git-dir', w.remote, 'rev-parse', 'main']))) }), new RegExp(`not a fast-forward ${MAX_TRIES} times`));
+  assert.throws(() => land(w, [e], undefined, { beforePush: mover(w, 99, () => tips.push(g(w.root, ['--git-dir', w.remote, 'rev-parse', 'main']))) }), new RegExp(`not a fast-forward( or by the remote while main moved)? ${MAX_TRIES} times`));
   assert.equal(tips.length, MAX_TRIES);
   assert.throws(() => g(w.root, ['--git-dir', w.remote, 'merge-base', '--is-ancestor', e.head, 'main']));   // the head is not on main
 });
 
 test('the time bound stops the retries early', () => {
   const w = world(); const e = pr(w, add());
-  assert.throws(() => land(w, [e], undefined, { beforePush: mover(w, 99), totalMs: 0 }), /not a fast-forward 1 times/);
+  assert.throws(() => land(w, [e], undefined, { beforePush: mover(w, 99), totalMs: 0 }), /not a fast-forward( or by the remote while main moved)? 1 times/);
 });
 
 test('a path that appears on main between tries is left out on the retry and goes back; the other head lands', () => {
@@ -190,16 +190,17 @@ test('a path that appears on main between tries is left out on the retry and goe
 const hookOnce = (w) => writeFileSync(join(w.remote, 'hooks', 'pre-receive'), `#!/bin/sh\nf="${w.root}/once"\nif [ ! -e "$f" ]; then : > "$f"; unset $(env | sed -n 's/^\\(GIT_[A-Z_]*\\)=.*/\\1/p'); cd "${w.work}" && git checkout -q main && echo moved >> README && git commit -qam moved && git push -q "${w.remote}" main; exit 1; fi\nexit 0\n`, { mode: 0o755 });
 const hookAlways = (w) => writeFileSync(join(w.remote, 'hooks', 'pre-receive'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
 
-test('another kind of refusal: its kind is printed as filtered data, and it is a FAULT (the switch is off)', () => {
-  assert.equal(RETRY_REMOTE_REJECTED_IF_MAIN_MOVED, false);
-  const w = world(); const e = pr(w, add()); hookOnce(w);
-  let text = ''; assert.throws(() => { try { land(w, [e]); } catch (x) { throw x; } }, /refused, not as a fast-forward/);
-  const lines = []; const w2 = world(); const e2 = pr(w2, add()); hookOnce(w2);
+test('PUSH-RACE: by DEFAULT (the switch is on) a remote rejection while main moved is retried and lands; main still is a FAULT; the kind is printed as data', () => {
+  assert.equal(RETRY_REMOTE_REJECTED_IF_MAIN_MOVED, true);
+  const lines = []; const w2 = world(); const e2 = pr(w2, add()); hookOnce(w2);   // main moves between build and push, and the push is refused
   const dir = mkdtempSync(join(w2.root, 'store-')); const parentsOf = (sha) => g(w2.root, ['--git-dir', w2.remote, 'rev-list', '--parents', '-n', '1', sha]).split(' ').slice(1);
-  assert.throws(() => run({ dir, remote: w2.remote, listJson: JSON.stringify([e2]), parentsOf, log: (s) => lines.push(s), waitMs: () => 0 }));
-  text = lines.join('\n');
+  const res = run({ dir, remote: w2.remote, listJson: JSON.stringify([e2]), parentsOf, log: (s) => lines.push(s), waitMs: () => 0 });   // no option: production's defaults
+  const text = lines.join('\n');
   assert.match(text, /attempt 1: tip [0-9a-f]{10}: refused, another kind\nattempt 1: the refusal's kind \(data, not acted on\): flag refused, summary \[remote rejected\] \(pre-receive hook declined\)/);
-  assert.doesNotMatch(text, /landed #/);
+  assert.match(text, /attempt 1: main moved since this attempt's tip[\s\S]*attempt 2: tip [0-9a-f]{10}: pushed/);
+  assert.equal(res.find((r) => r.pr === e2.pr)?.landed, true, 'RED on the base: the default was off, so this refusal was a FAULT with nothing landed');
+  const w3 = world(); const e3 = pr(w3, add()); hookAlways(w3);
+  assert.throws(() => land(w3, [e3]), /refused by the remote and main did not move/, 'main did not move: a FAULT at once, by default');
 });
 
 test('the kind filter keeps only plain characters and at most 120 of them', () => {
@@ -223,21 +224,21 @@ test('switch ON: a remote rejection while main moved is retried and lands; with 
 // A remote whose hook moves main and refuses on EVERY push: each refusal is a remote rejection while main moved.
 const hookEvery = (w) => writeFileSync(join(w.remote, 'hooks', 'pre-receive'), `#!/bin/sh\nm="${w.root}/inhook"\nif [ -e "$m" ]; then exit 0; fi\n: > "$m"; unset $(env | sed -n 's/^\\(GIT_[A-Z_]*\\)=.*/\\1/p'); cd "${w.work}" && git checkout -q main && git pull -q --ff-only "${w.remote}" main 2>/dev/null; echo moved >> README && git commit -qam moved && git push -q "${w.remote}" main; rm -f "$m"; exit 1\n`, { mode: 0o755 });
 
-test('switch ON: at most three retries of a remote rejection, then a FAULT; the kind line on EVERY such refusal', () => {
-  assert.equal(MAX_REMOTE_RETRIES, 3);
+test('switch ON: at most seven retries of a remote rejection, then a FAULT; the kind line on EVERY such refusal', () => {
+  assert.equal(MAX_REMOTE_RETRIES, 7);
   const w = world(); const e = pr(w, add()); hookEvery(w);
   const lines = []; const dir = mkdtempSync(join(w.root, 'store-')); const parentsOf = (sha) => g(w.root, ['--git-dir', w.remote, 'rev-list', '--parents', '-n', '1', sha]).split(' ').slice(1);
-  assert.throws(() => run({ dir, remote: w.remote, listJson: JSON.stringify([e]), parentsOf, log: (s) => lines.push(s), waitMs: () => 0, retryRemoteRejected: true }), /refused by the remote 4 times while main moved/);
+  assert.throws(() => run({ dir, remote: w.remote, listJson: JSON.stringify([e]), parentsOf, log: (s) => lines.push(s), waitMs: () => 0, retryRemoteRejected: true }), /refused by the remote 8 times while main moved/);
   const text = lines.join('\n');
-  assert.equal((text.match(/^attempt \d+: tip [0-9a-f]{10}: refused, another kind$/gm) || []).length, 4);
-  assert.equal((text.match(/^attempt \d+: the refusal's kind \(data, not acted on\): flag refused, summary \[remote rejected\]/gm) || []).length, 4);
+  assert.equal((text.match(/^attempt \d+: tip [0-9a-f]{10}: refused, another kind$/gm) || []).length, 8);
+  assert.equal((text.match(/^attempt \d+: the refusal's kind \(data, not acted on\): flag refused, summary \[remote rejected\]/gm) || []).length, 8);
   assert.doesNotMatch(text, /landed #/);
 });
 
 test('switch OFF: the kind line is printed on the one such refusal before the FAULT', () => {
   const w = world(); const e = pr(w, add()); hookEvery(w);
   const lines = []; const dir = mkdtempSync(join(w.root, 'store-')); const parentsOf = (sha) => g(w.root, ['--git-dir', w.remote, 'rev-list', '--parents', '-n', '1', sha]).split(' ').slice(1);
-  assert.throws(() => run({ dir, remote: w.remote, listJson: JSON.stringify([e]), parentsOf, log: (s) => lines.push(s), waitMs: () => 0 }), /refused, not as a fast-forward/);
+  assert.throws(() => run({ dir, remote: w.remote, listJson: JSON.stringify([e]), parentsOf, log: (s) => lines.push(s), waitMs: () => 0, retryRemoteRejected: false }), /refused, not as a fast-forward/);   // (PUSH-RACE) the off path, asked for by name
   assert.equal((lines.join('\n').match(/the refusal's kind \(data, not acted on\)/g) || []).length, 1);
 });
 
@@ -565,7 +566,7 @@ test('octopus: a refused push (a hook): nothing lands, nothing is reported lande
   const before = rg(w, ['rev-parse', 'main']); hookAlways(w);
   const lines = []; const dir = mkdtempSync(join(w.root, 'store-'));
   const parentsOf = (sha) => rg(w, ['rev-list', '--parents', '-n', '1', sha]).split(' ').slice(1);
-  assert.throws(() => runAny({ dir, remote: w.remote, listJson: JSON.stringify([e, o]), parentsOf, log: (s) => lines.push(s), waitMs: () => 0, shape: 'octopus' }), /refused, not as a fast-forward/);
+  assert.throws(() => runAny({ dir, remote: w.remote, listJson: JSON.stringify([e, o]), parentsOf, log: (s) => lines.push(s), waitMs: () => 0, shape: 'octopus' }), /refused by the remote and main did not move/);   // (PUSH-RACE) main still: a FAULT at once
   assert.doesNotMatch(lines.join('\n'), /^landed #/m);
   assert.match(lines.join('\n'), new RegExp(`^in the chain #${e.pr}$`, 'm'));
   assert.equal(rg(w, ['rev-parse', 'main']), before);
