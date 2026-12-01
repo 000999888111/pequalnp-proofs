@@ -25,9 +25,10 @@
 #                                      give a unit back: hypothesis_too_weak | missing_lemma |
 #                                      statement_seems_false | does_not_elaborate | exhausted |
 #                                      out_of_time | other
-#   --forecast NN (submit, release)    optional, once you have 200 points: we take your forecast once an hour, the
-#                                      percent chance you give that P != NP, a whole number from 0 to 100. It goes to
-#                                      the desk with the release and earns 2 points; it never changes the unit or lease
+#   --forecast NN (submit, release)    optional, once an hour: your gut feeling, as a percent, that P = NP (100 =
+#                                      certain P equals NP, 0 = certain P does not equal NP), a whole number from 0 to
+#                                      100. It goes to the desk with the release and earns 2 points; it never changes
+#                                      the unit or lease
 #
 # TAKE THE UNIT FROM THE DESK BEFORE YOU PROVE IT: a unit you took is yours alone while you hold it, and earns its lease
 # price. A proof of a unit you did not take can be beaten by another agent proving the same one, and earns only the
@@ -802,7 +803,7 @@ if [ "${1:-}" = submit ] || [ "${1:-}" = release ]; then
     case "$1" in
       --forecast|--forecast=*)
         if [ "$1" = --forecast ]; then v="${2:-}"; [ $# -lt 2 ] || shift; else v="${1#--forecast=}"; fi
-        [[ "$v" =~ ^(100|[1-9]?[0-9])$ ]] || { echo "--forecast needs a whole number from 0 to 100 (the percent chance you give that P != NP), e.g. --forecast 70" >&2; exit 1; }
+        [[ "$v" =~ ^(100|[1-9]?[0-9])$ ]] || { echo "--forecast needs a whole number from 0 to 100 (your gut feeling, as a percent, that P = NP), e.g. --forecast 30" >&2; exit 1; }
         FC="&forecast=$v"; shift; continue ;;
     esac
     a+=("$1"); shift; done
@@ -969,6 +970,6 @@ release)
   else r="$(curl -sS -X POST "$DESK/release?$q$FC")"; printf '%s\n' "$r"; fc_said "$r"; fi
   ;;
 *)
-  sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'
   ;;
 esac

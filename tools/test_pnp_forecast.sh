@@ -7,6 +7,8 @@
 #     to the desk, on release and on submit alike.
 #  3. release with no --forecast sends no forecast and prints exactly the desk's body, as before.
 #  4. the desk's note on a forecast it did not take is shown, cleaned to printable ASCII.
+#  5. the words a contributor reads (help, the refusal) ask the desk's question: the gut feeling, as a percent, that P = NP
+#     (R-262, 1 Dec), never the old P != NP chance, and name no points bar (removed 30 Nov).
 set -euo pipefail
 export GIT_ALLOW_PROTOCOL=file GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url./nonexistent-host-for-test.insteadOf GIT_CONFIG_VALUE_0=https://github.com/
 here="$(cd "$(dirname "$0")" && pwd)"; script="$here/pnp.sh"
@@ -54,4 +56,9 @@ fresh; run release L-t-1 out_of_time
 rel '{"released": "L-t-1", "reason": "other", "forecast_recorded": false, "forecast_note": "Already recorded for this window.\u001b[31m"}'
 fresh; run release L-t-1 other --forecast 55
 [ "$rc" = 0 ] && grep -qx 'your forecast was not recorded: Already recorded for this window. \[31m' "$t/out" || fail "the desk's note"; ok
+# 5. the question the help and the refusal ask
+fresh; run help
+grep -q 'your gut feeling, as a percent, that P = NP' "$t/out" && ! grep -qE 'P != NP|200 points' "$t/out" || fail "help asks the old question"; ok
+fresh; run release L-t-1 out_of_time --forecast 101
+[ "$rc" = 1 ] && grep -q 'your gut feeling, as a percent, that P = NP' "$t/err" && ! grep -q 'P != NP' "$t/err" || fail "the refusal asks the old question"; ok
 echo "pnp forecast: pass ($n cases)"
