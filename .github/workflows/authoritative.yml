@@ -716,8 +716,11 @@ jobs:
           # RE-RUN gets 1.5 times the limit: the intake sends cores=all only for a re-run after a time-limit fault that got a
           # place on pnp-8core, so that pair, and nothing else, is the re-run. Measured that morning: one proof can end at the
           # limit on one runner and pass on another (cores, memory, per-core speed); a longer second run is never a lower bar,
-          # since only the checker's ACCEPTED passes. A first run, a shadow run on the cloud pool and a reduction keep their limits.
-          if [ "${POOL:-}" = pnp-8core ] && [ "${CORES:-}" = all ]; then limit=$(( limit * 3 / 2 )); fi
+          # since only the checker's ACCEPTED passes. A first run and a reduction keep their limits.
+          # (RERUN-LIMIT-2, the time-limit owner, 1 Dec 12:1xZ, from ogchecker-2's pool-parity DIFFER on PR 65900) keyed on
+          # cores=all ALONE: only the intake's time-limit re-run sends it (on pnp-8core), and so does that re-run's pool shadow
+          # (on the cloud pool), which must be judged on the same clock as its twin, or the pair reads DIFFER by design.
+          if [ "${CORES:-}" = all ]; then limit=$(( limit * 3 / 2 )); fi
           [ "$limit" -le 2700 ] || limit=2700
           # A REDUCTION's own proof only assembles its children, so it is short: of 110 accepted
           # reduce runs (intake logs, 2026-11-24) the checker step took 58 s at the median and 251 s

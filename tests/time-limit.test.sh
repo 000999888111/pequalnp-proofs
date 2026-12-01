@@ -1,6 +1,7 @@
 #!/bin/bash
 # The checker's time limit (RERUN-LIMIT, 1 Dec): 1200 s + 240 per listed outside module, at most 2700; reductions 600;
-# the time-limit re-run (pool pnp-8core with cores=all, and only that pair) gets 1.5 times, still at most 2700.
+# the time-limit re-run (cores=all, which only the intake's time-limit re-run and its pool shadow send; RERUN-LIMIT-2) gets
+# 1.5 times, still at most 2700.
 set -u
 cd "$(dirname "$0")/.." || exit 2
 pass=0; failed=0; ok() { pass=$((pass+1)); echo "ok   $1"; }; bad() { failed=$((failed+1)); echo "FAIL $1"; }
@@ -22,7 +23,9 @@ check 0 check pnp-8core all 1800
 check 2 check pnp-8core all 2520
 check 3 check pnp-8core all 2700
 check 0 check pnp-8core '' 1200
-check 0 check pnp-gcp all 1200
-check 0 check standard all 1200
+check 0 check pnp-gcp all 1800
+check 2 check pnp-gcp all 2520
+check 0 check standard all 1800
+check 0 check pnp-gcp '' 1200
 check 2 reduce pnp-8core all 600
 echo "time-limit: $pass passed, $failed failed"; [ $failed -eq 0 ]
