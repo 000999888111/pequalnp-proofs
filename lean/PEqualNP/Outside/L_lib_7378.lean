@@ -1,0 +1,230 @@
+import Mathlib
+
+namespace PEqualNP.Outside.L_lib_7378_aux
+
+open scoped BigOperators
+
+private def mark {m : ℕ} (c : ZMod m → Fin 3) (i : ZMod m) : ℤ :=
+  if c (i - 1) = c (i + 1) then 1 else -1
+
+private lemma endpoint_perm :
+    ∀ x y : Fin 3, x ≠ y → ∃ e : Equiv.Perm (Fin 3), e x = 0 ∧ e y = 1 := by
+  decide +kernel
+
+-- Each row can be relabeled independently without changing any vertex sign.
+private lemma normalize {m n : ℕ} (c : Fin n → ZMod m → Fin 3)
+    (hc : ∀ k i, c k i ≠ c k (i + 1)) :
+    ∃ d : Fin n → ZMod m → Fin 3,
+      (∀ k i, d k i ≠ d k (i + 1)) ∧ (∀ k, d k 0 = 0) ∧ (∀ k, d k (-1) = 1) ∧
+      (∀ k i, mark (d k) i = mark (c k) i) := by
+  have he (k : Fin n) : ∃ e : Equiv.Perm (Fin 3), e (c k 0) = 0 ∧ e (c k (-1)) = 1 :=
+    endpoint_perm _ _ (by simpa using (hc k (-1)).symm)
+  choose e he0 he1 using he
+  refine ⟨fun k i => e k (c k i), fun k i h => hc k i ((e k).injective h), he0, he1, ?_⟩
+  intro k i
+  simp [mark, (e k).apply_eq_iff_eq]
+
+private def leftIndex {a b : ℕ} (x : ZMod a) : ZMod (a + b) := x.val
+
+private def rightIndex {a b : ℕ} (y : ZMod b) : ZMod (a + b) := (a + y.val : ℕ)
+
+private def glue {a b : ℕ} (c : ZMod a → Fin 3) (d : ZMod b → Fin 3)
+    (i : ZMod (a + b)) : Fin 3 :=
+  if i.val < a then c i.val else d (i.val - a : ℕ)
+
+private lemma glue_left {a b t : ℕ} (c : ZMod a → Fin 3) (d : ZMod b → Fin 3)
+    (ht : t < a) : glue c d t = c t := by
+  have hv : (t : ZMod (a + b)).val = t := ZMod.val_natCast_of_lt (by omega)
+  simp [glue, hv, ht]
+
+private lemma glue_right {a b t : ℕ} (c : ZMod a → Fin 3) (d : ZMod b → Fin 3)
+    (ht : t < b) : glue c d (↑(a + t) : ZMod (a + b)) = d t := by
+  have hv : ((a + t : ℕ) : ZMod (a + b)).val = a + t := ZMod.val_natCast_of_lt (by omega)
+  rw [glue, hv]
+  simp
+
+private lemma glue_leftIndex {a b : ℕ} [NeZero a] (c : ZMod a → Fin 3) (d : ZMod b → Fin 3)
+    (x : ZMod a) : glue c d (leftIndex (b := b) x) = c x := by
+  rw [leftIndex, glue_left c d (ZMod.val_lt x), ZMod.natCast_zmod_val]
+
+private lemma glue_rightIndex {a b : ℕ} [NeZero b] (c : ZMod a → Fin 3) (d : ZMod b → Fin 3)
+    (y : ZMod b) : glue c d (rightIndex (a := a) y) = d y := by
+  rw [rightIndex, glue_right c d (ZMod.val_lt y), ZMod.natCast_zmod_val]
+
+private lemma last_cast {m : ℕ} (hm : 0 < m) : ((m - 1 : ℕ) : ZMod m) = -1 := by
+  rw [Nat.cast_sub (by omega), ZMod.natCast_self, Nat.cast_one, zero_sub]
+
+private lemma covers {a b : ℕ} [NeZero (a + b)] (i : ZMod (a + b)) :
+    (∃ x : ZMod a, i = leftIndex (b := b) x) ∨
+    (∃ y : ZMod b, i = rightIndex (a := a) y) := by
+  by_cases h : i.val < a
+  · left
+    refine ⟨(i.val : ZMod a), ?_⟩
+    rw [leftIndex, ZMod.val_natCast_of_lt h, ZMod.natCast_zmod_val]
+  · right
+    have hi := ZMod.val_lt i
+    have h' : i.val - a < b := by omega
+    refine ⟨((i.val - a : ℕ) : ZMod b), ?_⟩
+    rw [rightIndex, ZMod.val_natCast_of_lt h', show a + (i.val - a) = i.val by omega,
+      ZMod.natCast_zmod_val]
+
+private lemma cast_succ {m t : ℕ} : ((t + 1 : ℕ) : ZMod m) = (t : ZMod m) + 1 := by
+  simp
+
+private lemma cast_pred {m t : ℕ} (h : 1 ≤ t) :
+    ((t - 1 : ℕ) : ZMod m) = (t : ZMod m) - 1 := by
+  rw [Nat.cast_sub h, Nat.cast_one]
+
+private lemma glue_left_succ {a b : ℕ} [NeZero a] (hb : 0 < b)
+    (c : ZMod a → Fin 3) (d : ZMod b → Fin 3) (h0 : c 0 = d 0) (x : ZMod a) :
+    glue c d (leftIndex (b := b) x + 1) = c (x + 1) := by
+  rw [leftIndex, ← cast_succ]
+  have hx := ZMod.val_lt x
+  by_cases h : x.val + 1 < a
+  · rw [glue_left c d h, cast_succ, ZMod.natCast_zmod_val]
+  · have hxa : x.val + 1 = a := by omega
+    have hz : x + 1 = 0 := by
+      rw [← ZMod.natCast_zmod_val x, ← cast_succ, hxa, ZMod.natCast_self]
+    rw [hxa, hz, h0]
+    simpa only [Nat.add_zero, Nat.cast_zero] using glue_right c d (t := 0) hb
+
+private lemma glue_left_pred {a b : ℕ} [NeZero a] (ha : 0 < a) (hb : 0 < b)
+    (c : ZMod a → Fin 3) (d : ZMod b → Fin 3) (h1 : c (-1) = d (-1)) (x : ZMod a) :
+    glue c d (leftIndex (b := b) x - 1) = c (x - 1) := by
+  have hx := ZMod.val_lt x
+  by_cases h : 1 ≤ x.val
+  · rw [leftIndex, ← cast_pred h, glue_left c d (show x.val - 1 < a by omega),
+      cast_pred h, ZMod.natCast_zmod_val]
+  · have hz : x = 0 := (ZMod.val_eq_zero x).mp (by omega)
+    have he := glue_right c d (t := b - 1) (show b - 1 < b by omega)
+    rw [show a + (b - 1) = a + b - 1 by omega, last_cast (by omega : 0 < a + b),
+      last_cast hb] at he
+    simpa [hz, leftIndex, h1] using he
+
+private lemma glue_right_succ {a b : ℕ} [NeZero b] (ha : 0 < a)
+    (c : ZMod a → Fin 3) (d : ZMod b → Fin 3) (h0 : c 0 = d 0) (y : ZMod b) :
+    glue c d (rightIndex (a := a) y + 1) = d (y + 1) := by
+  rw [rightIndex, ← cast_succ, Nat.add_assoc]
+  have hy := ZMod.val_lt y
+  by_cases h : y.val + 1 < b
+  · rw [glue_right c d h, cast_succ, ZMod.natCast_zmod_val]
+  · have hyb : y.val + 1 = b := by omega
+    have hz : y + 1 = 0 := by
+      rw [← ZMod.natCast_zmod_val y, ← cast_succ, hyb, ZMod.natCast_self]
+    rw [hyb, ZMod.natCast_self, hz, ← h0]
+    simpa only [Nat.cast_zero] using glue_left c d (t := 0) ha
+
+private lemma glue_right_pred {a b : ℕ} [NeZero b] (ha : 0 < a)
+    (c : ZMod a → Fin 3) (d : ZMod b → Fin 3) (h1 : c (-1) = d (-1)) (y : ZMod b) :
+    glue c d (rightIndex (a := a) y - 1) = d (y - 1) := by
+  have hy := ZMod.val_lt y
+  by_cases h : 1 ≤ y.val
+  · rw [rightIndex, ← cast_pred (show 1 ≤ a + y.val by omega),
+      show a + y.val - 1 = a + (y.val - 1) by omega,
+      glue_right c d (show y.val - 1 < b by omega), cast_pred h, ZMod.natCast_zmod_val]
+  · have hz : y = 0 := (ZMod.val_eq_zero y).mp (by omega)
+    have he := glue_left c d (t := a - 1) (show a - 1 < a by omega)
+    rw [cast_pred (show 1 ≤ a by omega), last_cast ha, h1] at he
+    simpa [hz, rightIndex] using he
+
+private lemma sum_left {n q : ℕ} {u : Fin n → ℤ} (h : ∑ k, u k = 0) :
+    ∑ p : Fin n × Fin q, u p.1 = 0 := by
+  rw [Fintype.sum_prod_type_right (fun p : Fin n × Fin q => u p.1)]
+  simp [h]
+
+private lemma sum_right {n q : ℕ} {v : Fin q → ℤ} (h : ∑ k, v k = 0) :
+    ∑ p : Fin n × Fin q, v p.2 = 0 := by
+  rw [Fintype.sum_prod_type (fun p : Fin n × Fin q => v p.2)]
+  simp [h]
+
+private lemma sum_cross {n q : ℕ} (u : Fin n → ℤ) {v : Fin q → ℤ} (h : ∑ k, v k = 0) :
+    ∑ p : Fin n × Fin q, u p.1 * v p.2 = 0 := by
+  rw [Fintype.sum_prod_type (fun p : Fin n × Fin q => u p.1 * v p.2)]
+  simp [← Finset.mul_sum, h]
+
+private lemma concatenate {a b n q : ℕ} (ha : 0 < a) (hb : 0 < b)
+    (hn : 0 < n) (hq : 0 < q) (c : Fin n → ZMod a → Fin 3) (d : Fin q → ZMod b → Fin 3)
+    (hc : ∀ k i, c k i ≠ c k (i + 1)) (hd : ∀ k i, d k i ≠ d k (i + 1))
+    (cm : ∀ i, ∑ k, mark (c k) i = 0) (dm : ∀ i, ∑ k, mark (d k) i = 0)
+    (cc : ∀ i j, i ≠ j → ∑ k, mark (c k) i * mark (c k) j = 0)
+    (dc : ∀ i j, i ≠ j → ∑ k, mark (d k) i * mark (d k) j = 0) :
+    ∃ (r : ℕ) (g : Fin r → ZMod (a + b) → Fin 3),
+      0 < r ∧ (∀ k i, g k i ≠ g k (i + 1)) ∧ (∀ i, ∑ k, mark (g k) i = 0) ∧
+      (∀ i j, i ≠ j → ∑ k, mark (g k) i * mark (g k) j = 0) := by
+  let : NeZero a := ⟨by omega⟩
+  let : NeZero b := ⟨by omega⟩
+  let : NeZero (a + b) := ⟨by omega⟩
+  obtain ⟨c', hc', c0, c1, cmark⟩ := normalize c hc
+  obtain ⟨d', hd', d0, d1, dmark⟩ := normalize d hd
+  let f (p : Fin n × Fin q) := glue (c' p.1) (d' p.2)
+  let e : Fin (n * q) ≃ Fin n × Fin q := finProdFinEquiv.symm
+  -- Across either join, each endpoint sees the same color as before.
+  have h0 (p : Fin n × Fin q) : c' p.1 0 = d' p.2 0 := (c0 p.1).trans (d0 p.2).symm
+  have h1 (p : Fin n × Fin q) : c' p.1 (-1) = d' p.2 (-1) := (c1 p.1).trans (d1 p.2).symm
+  have ls (p : Fin n × Fin q) (x : ZMod a) :
+      f p (leftIndex (b := b) x + 1) = c' p.1 (x + 1) :=
+    glue_left_succ hb _ _ (h0 p) x
+  have rs (p : Fin n × Fin q) (y : ZMod b) :
+      f p (rightIndex (a := a) y + 1) = d' p.2 (y + 1) :=
+    glue_right_succ ha _ _ (h0 p) y
+  have lm (p : Fin n × Fin q) (x : ZMod a) :
+      mark (f p) (leftIndex (b := b) x) = mark (c p.1) x := by
+    have hp : f p (leftIndex (b := b) x - 1) = c' p.1 (x - 1) :=
+      glue_left_pred ha hb _ _ (h1 p) x
+    rw [← cmark p.1 x, mark, hp, ls, mark]
+  have rm (p : Fin n × Fin q) (y : ZMod b) :
+      mark (f p) (rightIndex (a := a) y) = mark (d p.2) y := by
+    have hp : f p (rightIndex (a := a) y - 1) = d' p.2 (y - 1) :=
+      glue_right_pred ha _ _ (h1 p) y
+    rw [← dmark p.2 y, mark, hp, rs, mark]
+  refine ⟨n * q, fun k => f (e k), Nat.mul_pos hn hq, ?_, ?_, ?_⟩
+  · intro k i
+    rcases covers i with ⟨x, rfl⟩ | ⟨y, rfl⟩
+    · change f (e k) (leftIndex x) ≠ f (e k) (leftIndex x + 1)
+      have h : f (e k) (leftIndex x) = c' (e k).1 x := glue_leftIndex _ _ x
+      rw [h, ls]
+      exact hc' (e k).1 x
+    · change f (e k) (rightIndex y) ≠ f (e k) (rightIndex y + 1)
+      have h : f (e k) (rightIndex y) = d' (e k).2 y := glue_rightIndex _ _ y
+      rw [h, rs]
+      exact hd' (e k).2 y
+  · intro i
+    change (∑ k, mark (f (e k)) i) = 0
+    rw [Equiv.sum_comp e (fun p => mark (f p) i)]
+    rcases covers i with ⟨x, rfl⟩ | ⟨y, rfl⟩
+    · simp_rw [lm]
+      exact sum_left (cm x)
+    · simp_rw [rm]
+      exact sum_right (dm y)
+  · intro i j hij
+    change (∑ k, mark (f (e k)) i * mark (f (e k)) j) = 0
+    rw [Equiv.sum_comp e (fun p => mark (f p) i * mark (f p) j)]
+    rcases covers i with ⟨x, rfl⟩ | ⟨y, rfl⟩ <;> rcases covers j with ⟨x', rfl⟩ | ⟨y', rfl⟩
+    · simp_rw [lm]
+      exact sum_left (cc x x' (fun h => hij (congrArg leftIndex h)))
+    · simp_rw [lm, rm]
+      exact sum_cross (fun k => mark (c k) x) (dm y')
+    · simp_rw [lm, rm, mul_comm]
+      exact sum_cross (fun k => mark (c k) x') (dm y)
+    · simp_rw [rm]
+      exact sum_right (dc y y' (fun h => hij (congrArg rightIndex h)))
+
+end PEqualNP.Outside.L_lib_7378_aux
+
+open PEqualNP.Outside.L_lib_7378_aux in
+theorem PEqualNP.Outside.L_lib_7378 :
+  let balanced := fun (m : ℕ) =>
+    ∃ (n : ℕ) (cs : Fin n → ZMod m → Fin 3),
+      0 < n ∧
+      (∀ k : Fin n, ∀ i : ZMod m, cs k i ≠ cs k (i + 1)) ∧
+      (∀ i : ZMod m,
+        (Finset.univ : Finset (Fin n)).sum (fun k => if cs k (i - 1) = cs k (i + 1) then (1 : ℤ) else -1) = 0) ∧
+      (∀ i j : ZMod m, i ≠ j →
+        (Finset.univ : Finset (Fin n)).sum (fun k =>
+          (if cs k (i - 1) = cs k (i + 1) then (1 : ℤ) else -1) *
+          (if cs k (j - 1) = cs k (j + 1) then (1 : ℤ) else -1)) = 0)
+  ∀ (a b : ℕ), 3 ≤ a → 3 ≤ b → balanced a → balanced b → balanced (a + b) := by
+  dsimp only
+  intro a b ha hb
+  rintro ⟨n, c, hn, hc, cm, cc⟩ ⟨q, d, hq, hd, dm, dc⟩
+  exact concatenate (by omega) (by omega) hn hq c d hc hd cm dm cc dc
