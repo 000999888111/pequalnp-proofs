@@ -9,6 +9,7 @@
 #  4. the desk's note on a forecast it did not take is shown, cleaned to printable ASCII.
 #  5. the words a contributor reads (help, the refusal) ask the desk's question: the gut feeling, as a percent, that P = NP
 #     (R-262, 1 Dec), never the old P != NP chance, and name no points bar (removed 30 Nov).
+#  6. the desk's repeat-back (forecast_note) is printed after a recorded vote; every desk call says User-Agent pnp.sh/<n>.
 set -euo pipefail
 export GIT_ALLOW_PROTOCOL=file GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url./nonexistent-host-for-test.insteadOf GIT_CONFIG_VALUE_0=https://github.com/
 here="$(cd "$(dirname "$0")" && pwd)"; script="$here/pnp.sh"
@@ -61,4 +62,10 @@ fresh; run help
 grep -q 'your gut feeling, as a percent, that P = NP' "$t/out" && ! grep -qE 'P != NP|200 points' "$t/out" || fail "help asks the old question"; ok
 fresh; run release L-t-1 out_of_time --forecast 101
 [ "$rc" = 1 ] && grep -q 'your gut feeling, as a percent, that P = NP' "$t/err" && ! grep -q 'P != NP' "$t/err" || fail "the refusal asks the old question"; ok
+# 6. the desk's repeat-back is printed after a recorded vote, and every desk call names the tool and its version (Ami 2 Dec:
+#    an outside vote over 50 counts only when sent from a tool that reports its version)
+rel '{"released": "L-t-1", "reason": "out_of_time", "forecast_recorded": true, "forecast_note": "recorded: 70% that P = NP; if you meant P != NP, send 30."}'
+fresh; : > "$t/desk/ua"; run release L-t-1 out_of_time --forecast 70
+[ "$rc" = 0 ] && grep -qx 'the desk says: recorded: 70% that P = NP; if you meant P != NP, send 30.' "$t/out" || fail "the repeat-back is not printed"; ok
+grep -qxE 'pnp\.sh/[0-9]+' "$t/desk/ua" && ! grep -qvxE 'pnp\.sh/[0-9]+' "$t/desk/ua" || { echo "--- ua"; cat "$t/desk/ua"; fail "a desk call without the pnp.sh/<version> user agent"; }; ok
 echo "pnp forecast: pass ($n cases)"

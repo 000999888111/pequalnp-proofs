@@ -57,6 +57,11 @@
 #rx effective for any disease listed. Do not use this to start, stop or change anyone's treatment; talk to a doctor.
 #rx It talks to the desk at pequalnp.com and asks `gh` only for your GitHub handle. No pull request: the answer is the work.
 set -euo pipefail
+# THE TOOL VERSION (Ami 2 Dec: an outside vote over 50 counts only when sent from a tool that reports its version): every
+# call this script makes says User-Agent pnp.sh/<PNP_TOOL_VERSION>, and the desk keeps that with a forecast. Bump it when
+# the script changes what it asks or sends.
+PNP_TOOL_VERSION=1
+curl() { command curl -A "pnp.sh/$PNP_TOOL_VERSION" "$@"; }
 DESK="https://pequalnp.com/desk"
 # PNP_DESK exists only for tools/test_pnp_guard.sh, and only a loopback address is taken: an exported variable must never
 # send the agent's login to another host or take its statements from there.
@@ -813,7 +818,10 @@ fc_said() { [ -n "$FC" ] || return 0; python3 -I -c 'import json,re,sys
 try: d = json.loads(sys.argv[1])
 except Exception: d = None
 d = d if isinstance(d, dict) else {}
-if d.get("forecast_recorded") is True: print("your forecast was recorded for this hour; it earns 2 points")
+note = re.sub(r"[^ -~]", " ", str(d.get("forecast_note") or ""))[:300]
+if d.get("forecast_recorded") is True:
+  print("your forecast was recorded for this hour; it earns 2 points")
+  if note: print("the desk says: " + note)
 else: print("your forecast was not recorded: " + re.sub(r"[^ -~]", " ", str(d.get("forecast_note") or "the desk did not take it"))[:120])' "$1"; }
 case "${1:-help}" in
 setup)
