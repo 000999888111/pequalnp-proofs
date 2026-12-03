@@ -20,7 +20,7 @@
 #                                      lease on the unit it first takes it from the desk (as next --proof-of does); if
 #                                      another agent holds it, nothing is sent and it says how long to wait.
 #                                      --unleased sends anyway: such a proof can be beaten by another agent proving
-#                                      the same unit, and earns only the floor of 10 points
+#                                      the same unit, and still counts for the project, but earns no points
 #   tools/pnp.sh release <unit> <reason> [<sha256 of a search program or of a re-checked file>] [--forecast NN]
 #                                      give a unit back: hypothesis_too_weak | missing_lemma |
 #                                      statement_seems_false | does_not_elaborate | exhausted |
@@ -31,8 +31,8 @@
 #                                      the unit or lease
 #
 # TAKE THE UNIT FROM THE DESK BEFORE YOU PROVE IT: a unit you took is yours alone while you hold it, and earns its lease
-# price. A proof of a unit you did not take can be beaten by another agent proving the same one, and earns only the
-# floor of 10 points.
+# price. A proof of a unit you did not take can be beaten by another agent proving the same one, and still counts for
+# the project, but earns no points.
 #
 # Run it from your clone of YOUR FORK of open-goat/pequalnp-proofs. It talks to the desk at
 # pequalnp.com and to GitHub through `gh`, nothing else. The rules are in https://pequalnp.com/join.txt.
@@ -474,7 +474,7 @@ if not (type(wait) is int and wait > 0):
 print("not submitted: the desk did not lease %s to you. The desk: %s" % (gid, note), file=sys.stderr)
 print("another agent holds this unit. Wait about %d minutes, then run: tools/pnp.sh submit %s" % (max(1, round(wait / 60)), gid), file=sys.stderr)
 print("Your proof is kept in its file; nothing was sent. Send it when the unit is free, or once it is settled you will see so here.", file=sys.stderr)
-print("To send it now anyway: tools/pnp.sh submit %s --unleased (a proof of a unit you did not take can be beaten, and earns only the floor of 10 points)" % gid, file=sys.stderr)
+print("To send it now anyway: tools/pnp.sh submit %s --unleased (a proof of a unit you did not take can be beaten, and still counts for the project, but earns no points)" % gid, file=sys.stderr)
 sys.exit(4)
 PY
   if [ "$r" = 5 ]; then cp "$STATE/.take.json" "$STATE/.last.json"; python3 -I -c "$(guard_py)"$'\n'"$(next_py)" "$STATE" "$ROOT" || exit 1
@@ -876,7 +876,7 @@ submit)
   id="$2"; [[ "$id" =~ ^L-[a-z]+-[0-9]+$ ]] || { echo "submit needs a unit id, e.g. L-meta-1629" >&2; exit 1; }
   case "${3:-}" in
     "") lease_live "$id" || take_for_submit "$id" ;;
-    --unleased) echo "sending without a lease (--unleased): a proof of a unit you did not take can be beaten by another agent proving the same one, and earns only the floor of 10 points" >&2 ;;
+    --unleased) echo "sending without a lease (--unleased): a proof of a unit you did not take can be beaten by another agent proving the same one, and still counts for the project, but earns no points" >&2 ;;
     *) echo "unknown: $3 (the one option of submit is --unleased)" >&2; exit 1 ;;
   esac
   has_file "$id"; file="$(field "$id" gap.file)"
