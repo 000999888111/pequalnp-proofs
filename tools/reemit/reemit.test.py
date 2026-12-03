@@ -86,10 +86,37 @@ def stamp(t, line):
 
 
 class Host:
-    """The fixture host: path -> answer bytes; a path not served answers HTTP 404. Records every path requested."""
+    """The fixture host: path -> answer bytes; a path not served answers HTTP 404. Records every path requested.
+    A job log is served as the real endpoint does: the API answers `redirect` (302 by default) to a signed blob URL
+    (`location`, when set, picks it), and the blob answers 401 to any request carrying the token, else the log bytes
+    (or `blob_status`, when set)."""
+
+    API = 'https://api.github.com/'
 
     def __init__(self):
-        self.served, self.fail, self.calls = {}, {}, []
+        self.served, self.fail, self.calls, self.blob_calls, self.blobs = {}, {}, [], [], {}
+        self.redirect, self.location, self.blob_status = 302, None, None
+
+    def http(self, url, auth):
+        if url.startswith(self.API):
+            path = url[len(self.API):]
+            self.calls.append(path)
+            if not auth:
+                return 401, {}, b''
+            if path not in self.served:
+                return 404, {}, b''
+            loc = (self.location(path) if self.location else
+                   'https://productionresultssa14.blob.core.windows.net/actions-results/%s?sig=%s'
+                   % (hashlib.sha1(path.encode()).hexdigest(), MARKER))
+            if loc:
+                self.blobs[loc] = self.served[path]
+            return self.redirect, ({'location': loc} if loc else {}), b''
+        self.blob_calls.append(url)
+        if auth:
+            return 401, {}, b''
+        if self.blob_status:
+            return self.blob_status, {}, b''
+        return (200, {}, self.blobs[url]) if url in self.blobs else (404, {}, b'')
 
     def add(self, r, receipt_lines=None):
         run, att, repo = r['run_id'], r['run_attempt'], REPO
@@ -158,6 +185,7 @@ class Case(unittest.TestCase):
     def run_chunk(self, host, rows, size=120, index=0, out=None):
         path, sha = self.roster(rows)
         gate = reemit.RunGate(call=host.call, clock=lambda: 0.0, sleep=lambda s: None)
+        gate.http = host.http
         said = []
         rc = reemit.main(['reemit.py', '--roster', path, '--roster-sha256', sha, '--rows', str(len(rows)),
                           '--chunk-size', str(size),
@@ -246,6 +274,7 @@ class Parser(Case):
         r = surplus_record()
         host = Host().add(r)
         gate = reemit.RunGate(call=host.call, clock=lambda: 0.0, sleep=lambda s: None)
+        gate.http = host.http
         with self.assertRaises(prod.Refuse) as e:
             prod.produce(REPO, str(r['pr']), str(r['run_id']), '1', str(r['read_job_id']), self.stage, fetch=gate.fetch)
         self.assertIn('not in RD_PRODUCERS', str(e.exception))
@@ -352,8 +381,9 @@ class Refusals(Case):
         self.assertEqual(refused(self, receipt_lines=line), 'RECORD:payload.authorized')
 
     def test_host_error_on_the_log(self):
+        """The API's job-logs hop answers 404: the row is typed with its step and status, and the ledger verifies."""
         self.assertEqual(refused(self, lambda s, r: s.pop('repos/%s/actions/jobs/%d/logs' % (REPO, r['read_job_id']))),
-                         'HOST_ERROR')
+                         'HOST_ERROR:log.404')
 
     def test_rate_limit_stops_the_rest_of_the_chunk(self):
         a, b = fixture(0), fixture(1)
@@ -504,15 +534,15 @@ class Authority(Case):
     def test_run_whose_attempt_moves_mid_row_refuses(self):
         r = fixture(0)
         host = Host().add(r)
-        served, call = host.served, host.call
+        served, http = host.served, host.http
         top = 'repos/%s/actions/runs/%d' % (REPO, r['run_id'])
 
-        def moving(path):
-            out = call(path)
-            if path.endswith('/logs'):
+        def moving(url, auth):
+            out = http(url, auth)
+            if url.endswith('/logs'):
                 served[top] = dict(served[top], run_attempt=r['run_attempt'] + 1)
             return out
-        host.call = moving
+        host.http = moving
         self.run_chunk(host, [row_of(r)])
         self.assertEqual(self.codes(), ['RUN_ATTEMPT_MOVED'])
         self.assertEqual(os.listdir(os.path.join(self.out, 'records')), [])
@@ -538,6 +568,101 @@ class Authority(Case):
                                           jobs_key(r), log_key(r), top])
         self.assertEqual(logs_requested(host), [log_key(r)])
         self.assertEqual(self.verify(sha, path)[0], 0)
+
+
+class HostErrors(Case):
+    """A host error names its step and status class; only the three digits of gh's error text are ever read."""
+
+    def test_each_step_typed(self):
+        for step, key in (('run', lambda r: 'repos/%s/actions/runs/%d' % (REPO, r['run_id'])),
+                          ('attempt', run_key), ('jobs', jobs_key),
+                          ('contents', lambda r: 'repos/%s/contents/%s?ref=%s' % (REPO, form.WORKFLOW, r['run_head_sha']))):
+            out = tempfile.mkdtemp(dir=self.tmp)
+            r = fixture(0)
+            host = Host().add(r)
+            host.fail[key(r)] = b'gh: Not Found (HTTP 404)'
+            self.run_chunk(host, [row_of(r)], out=out)
+            self.assertEqual([ln.get('code', 'ok') for ln in self.ledger(out)[1]], ['HOST_ERROR:%s.404' % step], step)
+
+    def test_gh_error_text_never_leaks(self):
+        """Only the digits of 'HTTP <nnn>' are read; a line without them, or with a longer number, is 'none'. The
+        MARKER in the error text reaches no output file and no printed line (tearDown)."""
+        for err, want in ((b'gh: ' + MARKER.encode() + b' upstream (HTTP 502)\n' + MARKER.encode(), 'HOST_ERROR:jobs.502'),
+                          (MARKER.encode() + b' no status line', 'HOST_ERROR:jobs.none'),
+                          (b'(HTTP 5021) ' + MARKER.encode(), 'HOST_ERROR:jobs.none'),
+                          (b'', 'HOST_ERROR:jobs.none')):
+            out = tempfile.mkdtemp(dir=self.tmp)
+            r = fixture(0)
+            host = Host().add(r)
+            host.fail[jobs_key(r)] = err
+            self.run_chunk(host, [row_of(r)], out=out)
+            lines = self.ledger(out)[1]
+            self.assertEqual([ln.get('code', 'ok') for ln in lines], [want], want)
+            self.assertNotIn(MARKER, json.dumps(lines))
+            self.assertEqual(self.verify(hashlib.sha256(open(os.path.join(self.tmp, 'roster.jsonl'), 'rb').read()).hexdigest(),
+                                         os.path.join(self.tmp, 'roster.jsonl'), out=out)[0], 0)
+
+
+class LogRedirect(Case):
+    """The job log in two explicit hops: the API's redirect is read, never followed, and the signed blob URL is fetched
+    with no token (the fake blob answers 401 to the token, as the real one was measured to)."""
+
+    def test_each_redirect_status_reaches_the_log_without_the_token(self):
+        for status in (302, 303, 307):
+            out = tempfile.mkdtemp(dir=self.tmp)
+            r = fixture(0)
+            host = Host().add(r)
+            host.redirect = status
+            rc, said, path, sha = self.run_chunk(host, [row_of(r)], out=out)
+            self.assertEqual([ln.get('code', 'ok') for ln in self.ledger(out)[1]], ['ok'], status)
+            self.assertEqual(len(host.blob_calls), 1, status)
+            self.assertEqual(self.verify(sha, path, out=out)[0], 0)
+
+    def code_with(self, setup):
+        r = fixture(0)
+        host = Host().add(r)
+        setup(host)
+        self.run_chunk(host, [row_of(r)])
+        self.assertEqual(os.listdir(os.path.join(self.out, 'records')), [])
+        return self.codes()[0], host
+
+    def test_redirect_without_location(self):
+        def setup(h):
+            h.location = lambda path: ''
+        code, host = self.code_with(setup)
+        self.assertEqual((code, host.blob_calls), ('HOST_ERROR:log.nolocation', []))
+
+    def test_location_not_https_or_not_a_blob_host_is_never_fetched(self):
+        for loc in ('http://productionresultssa14.blob.core.windows.net/x?sig=1',
+                    'https://example.com/x?sig=1',
+                    'https://productionresultssa14.blob.core.windows.net.example.com/x',
+                    'https://user@productionresultssa14.blob.core.windows.net/x',
+                    'https://productionresultssa14.blob.core.windows.net:8443/x',
+                    'https://api.github.com/repos/x/logs',
+                    '/relative/path'):
+            out = tempfile.mkdtemp(dir=self.tmp)
+            r = fixture(0)
+            host = Host().add(r)
+            host.location = lambda path, loc=loc: loc
+            self.run_chunk(host, [row_of(r)], out=out)
+            self.assertEqual([ln.get('code', 'ok') for ln in self.ledger(out)[1]], ['HOST_ERROR:log.badlocation'], loc)
+            self.assertEqual(host.blob_calls, [], loc)
+
+    def test_blob_401(self):
+        def setup(h):
+            h.blob_status = 401
+        self.assertEqual(self.code_with(setup)[0], 'HOST_ERROR:blob.401')
+
+    def test_api_hop_other_status(self):
+        def setup(h):
+            h.redirect = 500
+        code, host = self.code_with(setup)
+        self.assertEqual((code, host.blob_calls), ('HOST_ERROR:log.500', []))
+
+    def test_api_hop_rate_limit_stops_the_chunk(self):
+        def setup(h):
+            h.redirect = 429
+        self.assertEqual(self.code_with(setup)[0], 'HOST_STOPPED')
 
 
 class Roster(Case):

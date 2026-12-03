@@ -33,7 +33,15 @@ Then the producer runs on the read job with gated_blob (it re-reads nothing: eve
 its refusal mapped to a code, and the record must pass v6form.record_problems (the hub's v6 form, the roster's head,
 kind, k, path, unit and workflow object, the derived attempt and job ids, a cleared reader, the strict receipt shape,
 the pinned producer).
-A host 403 or 429 stops the chunk: every row after it is HOST_STOPPED. Any other host error is the row's HOST_ERROR.
+A host 403 or 429 stops the chunk: every row after it is HOST_STOPPED. Any other host error is the row's
+HOST_ERROR:<step>.<status>: step is the call that failed (run, attempt, repo, contents, jobs, log, blob, rerun, producer) and
+status is the three digits of gh's "HTTP <nnn>" line, or "none" when gh printed none (a gh error, a timeout, rc 127).
+Only those digits are read from gh's error text; nothing else of it is ever kept, printed or written.
+THE LOG is read in two explicit hops (log_two_step), never by a client that follows the redirect: the job-logs endpoint
+with the job's token and no redirect following must answer 302, 303 or 307 with a Location that is https on
+*.blob.core.windows.net (else HOST_ERROR:log.nolocation or log.badlocation; any other status, log.<status>), and that
+signed URL is fetched with NO Authorization header and must answer 200 (else HOST_ERROR:blob.<status>). The token on
+the blob hop answers 401 (measured on a run of this workflow's own repository), which is why the hop is explicit.
 OUTPUT in --out, and nothing else:
   records/CREDIT-REC.<...>.json            each passing row's record, the producer's exact bytes, read-only
   CREDIT-MANIFEST.<12 hex>.jsonl           the hub's manifest form (credit_record.js manifestRecords), written by the
@@ -45,7 +53,7 @@ OUTPUT in --out, and nothing else:
 The log, the run JSON and the receipt line are held in memory only and never printed, logged or written; a refused
 row's record is deleted from the stage. Prints ONE line of counts and codes. Exit 0 when the artifact is written.
 """
-import hashlib, importlib.util, json, os, re, stat, sys
+import hashlib, importlib.util, json, os, re, stat, sys, urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MAX_CHUNK = 120
@@ -115,13 +123,101 @@ class HostStop(Exception):
     pass
 
 
+HTTP_STATUS_RE = re.compile(rb'HTTP ([1-5][0-9][0-9])(?![0-9])')
+LOG_REDIRECTS = (302, 303, 307)
+BLOB_HOST_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,62}\.blob\.core\.windows\.net')
+API_ROOT = 'https://api.github.com/'
+
+
+def http_get(url, auth):
+    """One GET with NO redirect following: (status or None, lower-cased headers, body). With auth, the job's own token
+    (GH_TOKEN) is sent; without, no Authorization header at all. Nothing of an error is kept but its status."""
+    import urllib.error, urllib.request
+
+    class NoFollow(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **kw):
+            return None
+    headers = {'User-Agent': 'pequalnp-reemit'}
+    if auth:
+        token = os.environ.get('GH_TOKEN', '')
+        if not token:
+            return None, {}, b''
+        headers.update({'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json',
+                        'X-GitHub-Api-Version': '2022-11-28'})
+    try:
+        with urllib.request.build_opener(NoFollow).open(urllib.request.Request(url, headers=headers), timeout=120) as r:
+            return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
+    except urllib.error.HTTPError as e:
+        hdrs = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
+        e.close()
+        return e.code, hdrs, b''
+    except Exception:
+        return None, {}, b''
+
+
+def blob_location(loc):
+    """A signed log URL is admitted only as https on *.blob.core.windows.net, default port, no user part."""
+    try:
+        u = urllib.parse.urlsplit(loc)
+        port = u.port
+    except (ValueError, TypeError, AttributeError):
+        return False
+    return (u.scheme == 'https' and isinstance(u.hostname, str) and BLOB_HOST_RE.fullmatch(u.hostname) is not None
+            and port in (None, 443) and u.username is None and u.password is None)
+
+
+def status_word(s):
+    return str(s) if isinstance(s, int) and not isinstance(s, bool) and 100 <= s <= 599 else 'none'
+
+
+def status_of(rc, err):
+    """The status class of one failed call: the three digits of gh's first 'HTTP <nnn>', else 'none'."""
+    if rc == 0:
+        return None
+    m = HTTP_STATUS_RE.search(err if isinstance(err, bytes) else b'')
+    return m.group(1).decode('ascii') if m else 'none'
+
+
 class RunGate(batch.Gate):
     """The landed gate, plus a run-long cache of the answers that do not change within a run: the repository, a
-    compare of the default branch with a run head, and the workflow file at a commit."""
+    compare of the default branch with a run head, and the workflow file at a commit. It also keeps the status class
+    of the last host call (status_of), the only thing ever read from a failed call's error text."""
 
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
         self.keep = {}
+        self.http = http_get                     # (url, auth) -> (status, headers, body); a test injects its fake
+        self.step, self.status = None, None
+        inner = self.call
+
+        def call(path):
+            if path.endswith('/logs'):
+                rc, out, err, self.step, self.status = self.log_two_step(path)
+                return rc, out, err
+            rc, out, err = inner(path)
+            self.step, self.status = None, status_of(rc, err)
+            return rc, out, err
+        self.call = call
+
+    def log_two_step(self, path):
+        """(rc, body, synthetic error text, failing step, status) of a job log read in two explicit hops."""
+        s, hdrs, body = self.http(API_ROOT + path, True)
+        if s == 200:
+            return 0, body, b'', None, None
+        if s in (403, 429):                      # the landed gate's chunk stop
+            return 1, b'', b'HTTP %d' % s, 'log', str(s)
+        if s not in LOG_REDIRECTS:
+            return 1, b'', b'', 'log', status_word(s)
+        loc = hdrs.get('location')
+        if not (isinstance(loc, str) and loc):
+            return 1, b'', b'', 'log', 'nolocation'
+        if not blob_location(loc):
+            return 1, b'', b'', 'log', 'badlocation'
+        self.calls += 1
+        s, _, body = self.http(loc, False)
+        if s != 200:
+            return 1, b'', b'', 'blob', status_word(s)
+        return 0, body, b'', None, None
 
     def fetch(self, path):
         if path in self.keep:
@@ -133,14 +229,14 @@ class RunGate(batch.Gate):
         return super().fetch(path)
 
 
-def host(fn):
-    """A gate call; a 403 or 429 stops the chunk, any other host error is the row's."""
+def host(gate, step, fn):
+    """A gate call at `step`; a 403 or 429 stops the chunk, any other host error is the row's HOST_ERROR:<step>.<status>."""
     try:
         return fn()
     except batch.Stop as e:
         if 'HTTP 403' in str(e) or 'HTTP 429' in str(e):
             raise HostStop()
-        raise RowError('HOST_ERROR')
+        raise RowError('HOST_ERROR:%s.%s' % (getattr(gate, 'step', None) or step, getattr(gate, 'status', None) or 'none'))
 
 
 def load_roster(path, want, nrows):
@@ -187,7 +283,7 @@ def api(raw, code):
 
 def jobs_of(gate, run, attempt):
     """The attempt's job list, every job of that run and attempt. Kept in the gate's per-row cache for the producer."""
-    listing = api(host(lambda: gate.fetch_cached('repos/%s/actions/runs/%d/attempts/%d/jobs' % (form.REPO, run, attempt))),
+    listing = api(host(gate, 'jobs', lambda: gate.fetch_cached('repos/%s/actions/runs/%d/attempts/%d/jobs' % (form.REPO, run, attempt))),
                   'JOBS_FORM')
     jobs = listing.get('jobs')
     if not isinstance(jobs, list) or not all(isinstance(j, dict) for j in jobs):
@@ -208,10 +304,10 @@ def receipt(log, prod):
         return None
 
 
-def run_now(row, gate):
+def run_now(row, gate, step='run'):
     """a (the run): the run as read now, a real host call each time. Returns its current run_attempt."""
     repo, run = form.REPO, row['run']
-    r = api(host(lambda: gate.fetch_cached('repos/%s/actions/runs/%d' % (repo, run))), 'RUN_FORM')
+    r = api(host(gate, step, lambda: gate.fetch_cached('repos/%s/actions/runs/%d' % (repo, run))), 'RUN_FORM')
     if r.get('id') != run:
         raise RowError('RUN_NOT_THAT_ATTEMPT')
     if r.get('path') != form.WORKFLOW:
@@ -247,7 +343,7 @@ def check_attempt(row, attempt, gate):
     """a and b: the attempt, read and verified, and the workflow object at its head (both kept in the gate's cache: the
     producer reads them from memory). Returns the authenticated workflow object."""
     repo, run = form.REPO, row['run']
-    r = api(host(lambda: gate.fetch_cached('repos/%s/actions/runs/%d/attempts/%d' % (repo, run, attempt))), 'RUN_FORM')
+    r = api(host(gate, 'attempt', lambda: gate.fetch_cached('repos/%s/actions/runs/%d/attempts/%d' % (repo, run, attempt))), 'RUN_FORM')
     if r.get('id') != run or r.get('run_attempt') != attempt:
         raise RowError('RUN_NOT_THAT_ATTEMPT')
     if r.get('path') != form.WORKFLOW:
@@ -259,7 +355,7 @@ def check_attempt(row, attempt, gate):
         raise RowError('RUN_REPO')
     default = rrepo.get('default_branch')
     if default is None:
-        default = api(host(lambda: gate.fetch('repos/' + repo)), 'RUN_FORM').get('default_branch')
+        default = api(host(gate, 'repo', lambda: gate.fetch('repos/' + repo)), 'RUN_FORM').get('default_branch')
     if not (isinstance(default, str) and default) or r.get('head_branch') != default:
         raise RowError('RUN_NOT_DEFAULT_BRANCH')
     if r.get('status') != 'completed' or r.get('conclusion') != 'success':
@@ -267,7 +363,7 @@ def check_attempt(row, attempt, gate):
     head = r.get('head_sha')
     if not form.is_str(head, form.H40):
         raise RowError('RUN_FORM')
-    w = api(host(lambda: gate.fetch('repos/%s/contents/%s?ref=%s' % (repo, form.WORKFLOW, head))), 'RUN_FORM')
+    w = api(host(gate, 'contents', lambda: gate.fetch('repos/%s/contents/%s?ref=%s' % (repo, form.WORKFLOW, head))), 'RUN_FORM')
     blob = w.get('sha')
     if w.get('path') != form.WORKFLOW or w.get('type') != 'file' or blob not in PILOT_WORKFLOW_OBJECTS:
         raise RowError('WORKFLOW_NOT_PILOT')
@@ -288,12 +384,12 @@ def derive(row, gate, prod):
     if len(checks) != 1 or len(reads) != 1 or not all(form.is_int(x, 1) for x in checks + reads):
         raise RowError('NO_SUCCESSFUL_JOBS')
     # d (the head): the first receipt access of the row, for the one attempt that may be bound.
-    p = receipt(host(lambda: gate.fetch_cached('repos/%s/actions/jobs/%d/logs' % (repo, reads[0]))), prod)
+    p = receipt(host(gate, 'log', lambda: gate.fetch_cached('repos/%s/actions/jobs/%d/logs' % (repo, reads[0]))), prod)
     if p is None:
         raise RowError('RECEIPT_NOT_ONE')
     if p.get('pr') != row['pr'] or p.get('head') != row['head']:
         raise RowError('NO_MATCHING_ATTEMPT')
-    if run_now(row, gate) != attempt:                # the run moved to another attempt between the reads
+    if run_now(row, gate, 'rerun') != attempt:       # the run moved to another attempt between the reads
         raise RowError('RUN_ATTEMPT_MOVED')
     return {'attempt': attempt, 'check_job': checks[0], 'read_job': reads[0]}, blob, group
 
@@ -303,7 +399,7 @@ def produce_row(row, gate, prod, stage, producer):
     gate.forget()
     d, blob, group = derive(row, gate, prod)         # a, b, c from metadata, then d: the current attempt only
     try:
-        name, sha = host(lambda: prod.produce(form.REPO, str(row['pr']), str(row['run']), str(d['attempt']),
+        name, sha = host(gate, 'producer', lambda: prod.produce(form.REPO, str(row['pr']), str(row['run']), str(d['attempt']),
                                               str(d['read_job']), stage, fetch=gate.fetch, gated_blob=blob))
     except prod.Refuse as e:
         why = str(e)
