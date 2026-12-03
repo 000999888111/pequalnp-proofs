@@ -1,0 +1,5 @@
+import PEqualNP.Defs
+
+theorem PEqualNP.Outside.L_lib_8558 :
+    let vs := List.range 7; let blank := List.replicate 7 3; let palette := [0,1,2]; let adj := fun (v : Nat) => ([[1,3,4],[0,3],[3,6],[0,1,2,4,5],[0,3,6],[3,6],[2,4,5]] : List (List Nat)).getD v []; let col := fun (cs : List Nat) (v : Nat) => cs.getD v 3; let free := fun (cs : List Nat) (v : Nat) => palette.filter (fun c => (adj v).all (fun u => col cs u != c)); let step := fun (cs : List Nat) (v : Nat) => if cs.contains 4 then cs else cs.set v ((free cs v).headD 4); let valid := fun (cs : List Nat) => vs.all (fun v => col cs v < 3 && (adj v).all (fun w => col cs v != col cs w)); let sat := fun (cs : List Nat) (v : Nat) => (palette.filter (fun c => (adj v).any (fun w => col cs w == c))).length; let rank := fun (cs : List Nat) (v : Nat) => (sat cs v * 8 + (adj v).length) * 8 + (7 - v); let dsatur := vs.foldl (fun cs _ => let alive := vs.filter (fun v => col cs v == 3); let v := alive.foldl (fun a b => if rank cs a < rank cs b then b else a) (alive.headD 0); step cs v) blank; let answer0 := dsatur; answer0 = [1,2,1,0,2,1,0] ∧ valid answer0 = true := by
+  decide +kernel
