@@ -52,9 +52,9 @@ jobs:
     timeout-minutes: 60
     env:
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-      # THE ROSTER: reemit/roster.jsonl. PLACEHOLDER until the roster commit: all zeros and 0 rows refuse every run.
-      ROSTER_SHA256: '0000000000000000000000000000000000000000000000000000000000000000'
-      ROSTER_ROWS: '0'
+      # THE ROSTER: reemit/roster.jsonl, the 2,688 rows the drain reader froze (handoff 20261203T1527Z), pinned by digest and count.
+      ROSTER_SHA256: 'ed8a95bfa915589595b6d0e56952e966ce887d7cf0e2e0ff41b3b22ae76a2ae5'
+      ROSTER_ROWS: '2688'
       # 60 rows: two chunks fit one hour's 1,000 calls at their worst (2 x 421 = 842), leaving room for this
       # repository's other workflows, so 120 rows an hour at the ceiling.
       CHUNK_SIZE: '60'
