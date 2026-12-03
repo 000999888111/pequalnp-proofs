@@ -1,0 +1,98 @@
+# THE BOUNDED RE-EMIT PILOT: the checker's v6 credit records for exactly the 20 pilot rows mac.Lior approved by number
+# (hub 6b118ba301), reemit/pilot-roster.jsonl, whose sha256 is pinned below. og-checker's terms (producer review
+# 8caf410ec44c, workflow review 89769a15438d): no blanket workflow-object allowlist; each row bound to its exact run,
+# attempt, hosted job group and head; acceptance against the frozen roster and this named run.
+#
+# No inputs: nothing to type, nothing to mistype. The job refuses any roster but the pinned one, and any start but the
+# default branch.
+#
+# What runs: tools/reemit/reemit.py, which drives tools/reemit/credit-record.py (the landed producer e433e68f plus ONE
+# narrow parameter, gated_blob; its object is pinned below and is each record's `producer`) through the landed batch
+# tool's paced gate. Per row, BEFORE the producer runs, it checks on the runner through the API:
+#   a. the run is authoritative.yml, workflow_dispatch, this repository, the default branch, the attempt a success;
+#   b. authoritative.yml at the run's head is one of exactly four objects (5d381e34, 8beb57a9, d16d88e7, 55be704a);
+#   c. every job of the attempt ran on the authoritative hosted group (group 0 "GitHub Actions", ubuntu-24.04, a
+#      "GitHub Actions <n>" runner, no shadow marker): else RUNNER_NOT_AUTHORITATIVE;
+#   d. the attempt is the one whose read receipt names this pr and head.
+# Only then does the producer run, with that one object passed as authenticated for that exact run. The record is
+# checked against the hub's v6 form and the roster row. Every failure is one typed code in the row ledger.
+#
+# What leaves: ONE artifact holding the typed v6 records, the hub-form manifest and the typed row ledger (naming this
+# run, and per row the attempt, job ids, workflow object and job-group receipt), checked by
+# tools/reemit/verify-artifact.py against the pinned roster and THIS run before upload. The log, the run JSON and the
+# receipt line live in memory only: no raw log line, blob, pull request body or anything contributor-written reaches an
+# output, the step summary or this log. Nothing of a contributor is checked out (sparse: /tools/reemit/ and /reemit/
+# only) and nothing of one runs.
+name: reemit-v6
+
+on:
+  workflow_dispatch:
+
+# Least privilege: read this repository's code and its own Actions runs and logs. No secret is used.
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: reemit-v6
+  cancel-in-progress: false
+
+jobs:
+  reemit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      # THE PILOT ROSTER: reemit/pilot-roster.jsonl, the 20 rows approved by number (hub 6b118ba301).
+      PILOT_ROSTER_SHA256: cdd3f6dd905b9b7d65c48acee615f83752a81598ac3ba80448527c8a5798fbdd
+      PILOT_ROWS: '20'
+      # THE PRODUCER: the git object of tools/reemit/credit-record.py, the landed open-goat/pequalnp tools/credit-record.py
+      # (e433e68f, a2602a8899) plus the gated_blob parameter only. A producer change is a reviewed change of this line.
+      PRODUCER_BLOB: 0543fde9e8e80693f0b8295726c6f3cf36936c03
+      # The landed batch tool (open-goat/pequalnp tools/credit-record-batch.py at 226fb1bf39), whose gate and manifest writer run here.
+      BATCH_BLOB: d1cce76c1bc6c96ad3474936a0a9e5171954ffbe
+    steps:
+      - name: Refuse a run from another branch
+        run: |
+          set +x -euo pipefail
+          [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ] || { echo "REFUSED: start this run from $DEFAULT_BRANCH"; exit 1; }
+      - name: Check out the pinned re-emit tools and the pilot roster
+        run: |
+          set +x -euo pipefail
+          git init -q "$RUNNER_TEMP/base"
+          git -C "$RUNNER_TEMP/base" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -C "$RUNNER_TEMP/base" config remote.origin.promisor true
+          git -C "$RUNNER_TEMP/base" sparse-checkout set --no-cone '/tools/reemit/' '/reemit/'
+          git -C "$RUNNER_TEMP/base" fetch -q --no-tags --filter=blob:none --depth 1 origin "$GITHUB_SHA"
+          git -C "$RUNNER_TEMP/base" checkout -q --detach FETCH_HEAD
+          [ "$(git -C "$RUNNER_TEMP/base" rev-parse HEAD)" = "$GITHUB_SHA" ] || { echo "REFUSED: the checkout is not the dispatched commit"; exit 1; }
+          [ "$(git -C "$RUNNER_TEMP/base" hash-object tools/reemit/credit-record.py)" = "$PRODUCER_BLOB" ] || { echo "REFUSED: the producer is not the pinned object"; exit 1; }
+          [ "$(git -C "$RUNNER_TEMP/base" hash-object tools/reemit/credit-record-batch.py)" = "$BATCH_BLOB" ] || { echo "REFUSED: the batch tool is not the pinned object"; exit 1; }
+          [ "$(sha256sum "$RUNNER_TEMP/base/reemit/pilot-roster.jsonl" | cut -d' ' -f1)" = "$PILOT_ROSTER_SHA256" ] || { echo "REFUSED: the roster is not the pinned pilot roster"; exit 1; }
+      - name: Re-emit the pilot rows
+        env:
+          # The job's own short-lived token: actions read and contents read on this repository only.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +x -euo pipefail
+          mkdir "$RUNNER_TEMP/out" "$RUNNER_TEMP/stage"
+          # reemit.py prints ONE line of counts and typed codes; it never prints a host answer.
+          python3 -I -B -S "$RUNNER_TEMP/base/tools/reemit/reemit.py" --roster "$RUNNER_TEMP/base/reemit/pilot-roster.jsonl" \
+            --roster-sha256 "$PILOT_ROSTER_SHA256" --rows "$PILOT_ROWS" --chunk-size "$PILOT_ROWS" --chunk-index 0 \
+            --producer "$PRODUCER_BLOB" --out "$RUNNER_TEMP/out" --stage "$RUNNER_TEMP/stage" | tee -a "$GITHUB_STEP_SUMMARY"
+          rmdir "$RUNNER_TEMP/stage"
+      - name: Verify the artifact against the pinned roster and this run, as the drain will
+        run: |
+          set +x -euo pipefail
+          python3 -I -B -S "$RUNNER_TEMP/base/tools/reemit/verify-artifact.py" --dir "$RUNNER_TEMP/out" \
+            --roster "$RUNNER_TEMP/base/reemit/pilot-roster.jsonl" --roster-sha256 "$PILOT_ROSTER_SHA256" \
+            --producer "$PRODUCER_BLOB" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            | tee -a "$GITHUB_STEP_SUMMARY" | grep -q '^VERIFIED '
+      - name: Upload the records, the manifest and the row ledger
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: reemit-v6-pilot-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          include-hidden-files: false
+          retention-days: 14
