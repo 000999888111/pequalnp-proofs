@@ -38,12 +38,6 @@ RD_WORKFLOW_BLOBS = frozenset({
     'dea628801e7da9846ba65b94626eaa6603ed52b6',
     'efd357bda9f09760e5dc0f3e60a2c85f1dd27920',
     'ceef48b058087ed09062fa84d26bd57320e37b0c',   # stage-2 PREPARED-BASE v4 (ogchecker-2, 30 Nov 13:21Z): the host-500 retry
-    # (3 Dec, the hosted re-emit) the four authoritative.yml objects since, each already an RD_PRODUCERS workflow object of the
-    # installed intake (intake-loop.py, the PRODUCER-PIN sets): the surplus runs that need records ran on the last of them
-    '5d381e34e3d605c928d8bf6b5819ca44ff72ad1f',
-    '8beb57a984c15a0d739db70e6f089139489ba3e0',
-    'd16d88e73f763a7c9717f59c50f36236cd818c10',
-    '55be704a4ff4116266e3013a9ddb1eeddb96f837',
 })
 V_FILE_RE = re.compile(r'^lean/PEqualNP/Outside/V_[a-z0-9_]+__k(0|[1-9][0-9]{0,3})\.lean$')
 # Row 5 (folder sharding, 30 Nov): a new value file may also sit at Outside/<kind>/b<id // 1000>/<name>; the kind
@@ -165,7 +159,7 @@ def api_json(raw, what):
     return obj
 
 
-def run_identity(repo, run, attempt, fetch):
+def run_identity(repo, run, attempt, fetch, gated_blob=None):
     """The run's own identity, read from the host; refuses anything but a project-dispatched authoritative.yml run whose
     head is on the default branch's history. Returns (workflow_path, event, run_head_sha, workflow_blob, run_started_at, run_updated_at)."""
     r = api_json(fetch('repos/%s/actions/runs/%d/attempts/%d' % (repo, run, attempt)), 'run')
@@ -205,7 +199,9 @@ def run_identity(repo, run, attempt, fetch):
         if git_blob(body) != blob:
             raise Refuse("the workflow file's content does not hash to its object")
     created = when(r.get('created_at'))
-    if created > when(RD_CUTOFF) and blob not in RD_WORKFLOW_BLOBS:
+    # gated_blob (the hosted re-emit pilot only): the ONE object a calling gate authenticated for THIS run; it admits
+    # nothing but the object read at this run's own head, and None keeps the rule above unchanged.
+    if created > when(RD_CUTOFF) and blob not in RD_WORKFLOW_BLOBS and blob != gated_blob:
         raise Refuse('a run after ' + RD_CUTOFF + ' on a workflow object not in RD_PRODUCERS')
     return wpath, event, head_sha, blob, stamp(r.get('run_started_at')), stamp(r.get('updated_at'))
 
@@ -229,7 +225,7 @@ def k_of(ukind, payload_path, record_path):
     return None, False
 
 
-def produce(repo, pr, run, attempt, job, outdir, fetch=gh_fetch, producer=None, now=None):
+def produce(repo, pr, run, attempt, job, outdir, fetch=gh_fetch, producer=None, now=None, gated_blob=None):
     """Returns (file name, sha256). Raises Refuse with the one reason."""
     if repo != REPO:
         raise Refuse('the repository is not ' + REPO)
@@ -237,9 +233,11 @@ def produce(repo, pr, run, attempt, job, outdir, fetch=gh_fetch, producer=None, 
         if not NUM_RE.fullmatch(v):
             raise Refuse('the ' + name + ' is not a number')
     pr, run, attempt, job = int(pr), int(run), int(attempt), int(job)
+    if gated_blob is not None and not (isinstance(gated_blob, str) and H40.fullmatch(gated_blob)):
+        raise Refuse('the gated workflow object is not 40 hex')
 
     workflow_path, event, run_head_sha, workflow_blob, run_started_at, run_updated_at = run_identity(repo, run, attempt,
-                                                                                                    fetch)
+                                                                                                    fetch, gated_blob)
 
     jobs = jobs_of(fetch('repos/%s/actions/runs/%d/attempts/%d/jobs' % (repo, run, attempt)), run, attempt)
     mine = [j for j in jobs if j['id'] == job]

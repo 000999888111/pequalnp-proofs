@@ -9,7 +9,7 @@ hub 6b1189d996: the roster carries only what the Mac holds):
                V_..__k<k>.lean; k is DERIVED from the path (row_k), null for surplus
   head         the accepted head, 40 hex
 The attempt, the check and read job ids and the reader decision are DERIVED on the runner (reemit.py derive) and handed
-to record_problems as `derived`.
+to record_problems as `derived`, with the workflow object the gate authenticated at the run's head (`workflow`).
 
 THE RECORD FORM is the hub's (hub/lib/pnp/credit_record.js RECORD_FORM, PAYLOAD_FORM and readerCleared, as cut in
 owe-by-digest: kind "surplus" with k null for an ordinary second), applied against the roster row, plus three things the
@@ -232,7 +232,7 @@ def record_problems(r, row, derived, name, producer):
         ('workflow_path', r['workflow_path'] == WORKFLOW),
         ('event', r['event'] == 'workflow_dispatch'),
         ('run_head_sha', is_str(r['run_head_sha'], H40)),
-        ('workflow_blob', is_str(r['workflow_blob'], H40)),
+        ('workflow_blob', is_str(r['workflow_blob'], H40) and r['workflow_blob'] == derived['workflow']),
         ('verdict', r['verdict'] == 'ACCEPTED'),
         ('reader', reader_cleared(rd) and rd.get('decision') in READERS),
         ('check_job_id', is_int(r['check_job_id']) and r['check_job_id'] == derived['check_job']),

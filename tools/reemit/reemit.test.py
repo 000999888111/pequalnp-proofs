@@ -1,6 +1,6 @@
-"""tools/reemit/reemit_test.py: the re-emit and its verifier on fixtures only, NO network.
+"""tools/reemit/reemit.test.py: the bounded pilot re-emit and its verifier on fixtures only, NO network.
 
-  python3 -I -B tools/reemit/reemit_test.py
+  python3 -I -B tools/reemit/reemit.test.py
 
 The host is a dict of fixture answers built from the two real v6 records in tools/reemit/fixtures (the hub's own test
 fixtures) plus synthetic surplus cases. Every log and host answer carries MARKER outside the receipt line; no output
@@ -26,14 +26,27 @@ PRODUCER = prod.git_blob(open(os.path.join(HERE, 'credit-record.py'), 'rb').read
 REPO = form.REPO
 MARKER = 'CONTRIBUTOR-MARKER-9f1c2e'
 FIX = sorted(os.path.join(HERE, 'fixtures', f) for f in os.listdir(os.path.join(HERE, 'fixtures')))
+PILOT = sorted(reemit.PILOT_WORKFLOW_OBJECTS)
+LIVE = '55be704a4ff4116266e3013a9ddb1eeddb96f837'
+RUN_ID, RUN_ATTEMPT = '9000000001', '1'        # the named hosted re-emit run the ledger header must state
+os.environ['GITHUB_RUN_ID'], os.environ['GITHUB_RUN_ATTEMPT'] = RUN_ID, RUN_ATTEMPT
+os.environ['GITHUB_SHA'] = 'c' * 40
+HOSTED = {'labels': ['ubuntu-24.04'], 'runner_group_id': 0, 'runner_group_name': 'GitHub Actions'}
 
 
-def fixture(i):
+def original(i):
     with open(FIX[i], 'rb') as fh:
         return json.loads(fh.read())
 
 
-def surplus_record(blob='ceef48b058087ed09062fa84d26bd57320e37b0c'):
+def fixture(i, blob=LIVE):
+    """A real v6 record whose run is served as having run a pilot workflow object (the fixtures ran 45d8ad44)."""
+    r = original(i)
+    r['workflow_blob'] = blob
+    return r
+
+
+def surplus_record(blob=LIVE):
     """A synthetic ordinary second: fixture 0 moved to kind surplus, an L_ path, k null, a run after the RD cutoff."""
     r = fixture(0)
     p = r['payload']
@@ -91,9 +104,9 @@ class Host:
                 'created_at': r['run_started_at'], 'run_started_at': r['run_started_at'], 'updated_at': r['run_updated_at'],
                 'display_title': MARKER, 'head_commit': {'message': MARKER},
                 'repository': {'full_name': repo, 'default_branch': 'main'}}
-        job = lambda i, name, start, end: {'id': i, 'name': name, 'run_id': run, 'run_attempt': att, 'status': 'completed',
-                                           'conclusion': 'success', 'started_at': start, 'completed_at': end,
-                                           'steps': [{'name': MARKER}]}
+        job = lambda i, name, start, end: dict(HOSTED, id=i, name=name, run_id=run, run_attempt=att, status='completed',
+                                               conclusion='success', started_at=start, completed_at=end,
+                                               runner_name='GitHub Actions %d' % (1000 + i % 1000), steps=[{'name': MARKER}])
         jobs = {'jobs': [job(r['check_job_id'], 'check', r['run_started_at'], r['check_completed_at']),
                          job(r['read_job_id'], 'read', r['check_completed_at'], r['run_updated_at'])]}
         s = self.served
@@ -145,7 +158,8 @@ class Case(unittest.TestCase):
         path, sha = self.roster(rows)
         gate = reemit.RunGate(call=host.call, clock=lambda: 0.0, sleep=lambda s: None)
         said = []
-        rc = reemit.main(['reemit.py', '--roster', path, '--roster-sha256', sha, '--chunk-size', str(size),
+        rc = reemit.main(['reemit.py', '--roster', path, '--roster-sha256', sha, '--rows', str(len(rows)),
+                          '--chunk-size', str(size),
                           '--chunk-index', str(index), '--producer', PRODUCER, '--out', out or self.out,
                           '--stage', self.stage], out=said.append, gate=gate)
         Case.printed += said
@@ -160,10 +174,10 @@ class Case(unittest.TestCase):
     def codes(self):
         return [ln.get('code', 'ok') for ln in self.ledger()[1]]
 
-    def verify(self, sha, roster=None, out=None):
+    def verify(self, sha, roster, out=None, run_id=RUN_ID, run_attempt=RUN_ATTEMPT, producer=PRODUCER):
         said = []
-        rc = verifier.main(['v', '--dir', out or self.out, '--roster-sha256', sha, '--producer', PRODUCER]
-                           + (['--roster', roster] if roster else []), out=said.append)
+        rc = verifier.main(['v', '--dir', out or self.out, '--roster', roster, '--roster-sha256', sha, '--producer',
+                            producer, '--run-id', run_id, '--run-attempt', run_attempt], out=said.append)
         Case.printed += said
         return rc, said[0]
 
@@ -171,7 +185,8 @@ class Case(unittest.TestCase):
 class Parser(Case):
     def test_real_fixtures_reproduce_their_records(self):
         """The two real v6 records re-emitted from their receipts: every field equal but the log digest (a fixture
-        log), the producer object (today's landed producer) and the production time."""
+        log), the producer object (the pilot copy), the production time and the workflow object (served as a pilot
+        object here)."""
         host = Host()
         recs = [fixture(0), fixture(1)]
         for r in recs:
@@ -186,11 +201,12 @@ class Parser(Case):
             got = json.loads(open(os.path.join(self.out, 'records', name), 'rb').read())
             self.assertEqual(got['payload_sha256'], r['payload_sha256'])
             self.assertEqual(got['producer'], PRODUCER)
-            for f in ('log_sha256', 'producer', 'produced_at'):
-                got.pop(f), r.pop(f)
-            self.assertEqual(got, r)
+            self.assertEqual(got['workflow_blob'], LIVE)
+            want = original(recs.index(r))
+            for f in ('log_sha256', 'producer', 'produced_at', 'workflow_blob'):
+                got.pop(f), want.pop(f)
+            self.assertEqual(got, want)
         self.assertEqual(self.verify(sha, path)[0], 0)
-        self.assertEqual(self.verify(sha)[0], 0)
 
     def test_surplus_ordinary_second(self):
         r = surplus_record()
@@ -213,11 +229,29 @@ class Parser(Case):
                          ('surplus', None, '55be704a4ff4116266e3013a9ddb1eeddb96f837', PRODUCER))
         self.assertEqual(self.verify(sha, path)[0], 0)
 
-    def test_workflow_object_outside_the_producer_set(self):
-        """A run after the RD cutoff on an authoritative.yml object the producer does not list is still refused."""
-        r = surplus_record(blob='0123456789abcdef0123456789abcdef01234567')
-        self.run_chunk(Host().add(r), [row_of(r)])
-        self.assertEqual(self.codes(), ['PRODUCER_WORKFLOW_OBJECT'])
+    def test_workflow_object_outside_the_pilot(self):
+        """Any object but the four is refused by the gate, before the producer: an unknown one, ceef48b0 (in the landed
+        producer's own list) and 45d8ad44 (the fixtures' own)."""
+        for blob in ('0123456789abcdef0123456789abcdef01234567', 'ceef48b058087ed09062fa84d26bd57320e37b0c',
+                     '45d8ad449ee9af2c870b0c8074b46740e5bb8d1c'):
+            r = surplus_record(blob=blob)
+            out = tempfile.mkdtemp(dir=self.tmp)
+            self.run_chunk(Host().add(r), [row_of(r)], out=out)
+            self.assertEqual([ln['code'] for ln in self.ledger(out)[1]], ['WORKFLOW_NOT_PILOT'], blob)
+
+    def test_without_the_gate_the_producer_still_refuses_the_four(self):
+        """The copy's rule is the landed one: called with no gated_blob it refuses a run on 55be704a, so only the
+        gate's per-run authentication admits it."""
+        r = surplus_record()
+        host = Host().add(r)
+        gate = reemit.RunGate(call=host.call, clock=lambda: 0.0, sleep=lambda s: None)
+        with self.assertRaises(prod.Refuse) as e:
+            prod.produce(REPO, str(r['pr']), str(r['run_id']), '1', str(r['read_job_id']), self.stage, fetch=gate.fetch)
+        self.assertIn('not in RD_PRODUCERS', str(e.exception))
+        with self.assertRaises(prod.Refuse):
+            prod.produce(REPO, str(r['pr']), str(r['run_id']), '1', str(r['read_job_id']), self.stage,
+                         fetch=gate.fetch, gated_blob='d16d88e73f763a7c9717f59c50f36236cd818c10')
+        self.assertEqual(os.listdir(self.stage), [])
 
 
 def refused(test, mutate_host=None, mutate_row=None, receipt_lines=None, record=None):
@@ -343,7 +377,6 @@ class Derivation(Case):
         rec = json.loads(open(os.path.join(self.out, 'records', ln['name']), 'rb').read())
         self.assertEqual((rec['run_attempt'], rec['check_job_id'], rec['read_job_id']), (3, a3['check_job_id'], a3['read_job_id']))
         self.assertEqual(self.verify(sha, path)[0], 0)
-        self.assertEqual(self.verify(sha)[0], 0)
 
     def test_two_attempts_name_the_same_pr_and_head(self):
         base = fixture(0)
@@ -371,10 +404,10 @@ class Derivation(Case):
         os.chmod(fp, 0o644)
         lines = open(fp, encoding='utf-8').read().splitlines()
         row = json.loads(lines[1])
-        row['check_job'] += 1
+        row['workflow'] = 'd16d88e73f763a7c9717f59c50f36236cd818c10'
         lines[1] = form.canon(row)
         open(fp, 'w', encoding='utf-8').write('\n'.join(lines) + '\n')
-        self.assertEqual(self.verify(sha, path), (2, 'REFUSED: a record fails the v6 form on check_job_id'))
+        self.assertEqual(self.verify(sha, path), (2, 'REFUSED: a record fails the v6 form on workflow_blob'))
 
 
 class Roster(Case):
@@ -382,7 +415,7 @@ class Roster(Case):
         r = fixture(0)
         path, sha = self.roster([row_of(r)])
         said = []
-        rc = reemit.main(['reemit.py', '--roster', path, '--roster-sha256', 'f' * 64, '--chunk-size', '20',
+        rc = reemit.main(['reemit.py', '--roster', path, '--roster-sha256', 'f' * 64, '--rows', '1', '--chunk-size', '20',
                           '--chunk-index', '0', '--producer', PRODUCER, '--out', self.out, '--stage', self.stage],
                          out=said.append, gate=reemit.RunGate(call=Host().add(r).call))
         self.assertEqual((rc, said), (2, ['REFUSED: ROSTER_DIGEST']))
@@ -398,13 +431,13 @@ class Roster(Case):
                 open(path, 'wb').write(data)
                 sha = hashlib.sha256(data).hexdigest()
             with self.assertRaises(reemit.Refused):
-                reemit.load_roster(path, sha)
+                reemit.load_roster(path, sha, len(rows or [r]))
 
     def test_producer_object_pinned(self):
         r = fixture(0)
         path, sha = self.roster([row_of(r)])
         said = []
-        rc = reemit.main(['reemit.py', '--roster', path, '--roster-sha256', sha, '--chunk-size', '20', '--chunk-index',
+        rc = reemit.main(['reemit.py', '--roster', path, '--roster-sha256', sha, '--rows', '1', '--chunk-size', '20', '--chunk-index',
                           '0', '--producer', '0' * 40, '--out', self.out, '--stage', self.stage], out=said.append)
         self.assertEqual((rc, said), (2, ['REFUSED: PRODUCER_OBJECT']))
 
@@ -448,10 +481,114 @@ class Verifier(Case):
 
     def test_other_roster_and_other_producer_refused(self):
         path, sha = self.good()
-        self.assertEqual(self.verify('e' * 64)[0], 2)
+        self.assertEqual(self.verify('e' * 64, path)[0], 2)
+        self.assertEqual(self.verify(sha, path, producer='1' * 40)[0], 2)
+        other, osha = self.roster([row_of(fixture(1))], name='other.jsonl')
+        self.assertEqual(self.verify(osha, other)[0], 2)
+
+    def test_roster_and_named_run_required(self):
+        path, sha = self.good()
         said = []
-        self.assertEqual(verifier.main(['v', '--dir', self.out, '--roster-sha256', sha, '--producer', '1' * 40],
-                                       out=said.append), 2)
+        self.assertEqual(verifier.main(['v', '--dir', self.out, '--roster-sha256', sha, '--producer', PRODUCER,
+                                        '--run-id', RUN_ID, '--run-attempt', RUN_ATTEMPT], out=said.append), 2)
+        self.assertEqual(verifier.main(['v', '--dir', self.out, '--roster', path, '--roster-sha256', sha, '--producer',
+                                        PRODUCER], out=said.append), 2)
+        self.assertEqual(self.verify(sha, path, run_id='9000000002'), (2, 'REFUSED: the ledger is not of the named run'))
+        self.assertEqual(self.verify(sha, path, run_attempt='2'), (2, 'REFUSED: the ledger is not of the named run'))
+        self.assertEqual(self.verify(sha, path)[0], 0)
+
+    def test_hosted_job_group_receipt_required(self):
+        """A ledger line whose job-group receipt is edited to a shadow group is refused."""
+        path, sha = self.good()
+        name = [n for n in os.listdir(self.out) if n.startswith('REEMIT-ROWS.')][0]
+        fp = os.path.join(self.out, name)
+        os.chmod(fp, 0o644)
+        lines = open(fp, encoding='utf-8').read().splitlines()
+        row = json.loads(lines[1])
+        row['jobs'][0].update(runner_group_id=6, runner_group_name='pnp-gcp')
+        lines[1] = form.canon(row)
+        open(fp, 'w', encoding='utf-8').write('\n'.join(lines) + '\n')
+        self.assertEqual(self.verify(sha, path),
+                         (2, 'REFUSED: an ok ledger line has no hosted job-group receipt for its check and read jobs'))
+
+
+def jobs_key(r):
+    return 'repos/%s/actions/runs/%d/attempts/%d/jobs' % (REPO, r['run_id'], r['run_attempt'])
+
+
+class Gate(Case):
+    def test_each_pilot_object_accepted_only_on_the_hosted_group(self):
+        for blob in PILOT:
+            r = surplus_record(blob=blob)
+            out = tempfile.mkdtemp(dir=self.tmp)
+            rc, said, path, sha = self.run_chunk(Host().add(r), [row_of(r)], out=out)
+            head, lines = self.ledger(out)
+            self.assertEqual([ln.get('code', 'ok') for ln in lines], ['ok'], blob)
+            self.assertEqual((lines[0]['workflow'], [j['runner_group_name'] for j in lines[0]['jobs']]),
+                             (blob, ['GitHub Actions', 'GitHub Actions']))
+            self.assertEqual(self.verify(sha, path, out=out)[0], 0)
+            for which in (0, 1):     # the check job, then the read job, on the shadow pool
+                out = tempfile.mkdtemp(dir=self.tmp)
+                host = Host().add(r)
+                host.served[jobs_key(r)]['jobs'][which].update(labels=['pnp-gcp'], runner_group_id=6,
+                                                               runner_group_name='pnp-gcp', runner_name='pnp-gcp-1')
+                self.run_chunk(host, [row_of(r)], out=out)
+                self.assertEqual([ln['code'] for ln in self.ledger(out)[1]], ['RUNNER_NOT_AUTHORITATIVE'], (blob, which))
+
+    def test_shadow_self_hosted_and_foreign_runners_refused(self):
+        cases = (
+            {'labels': ['pnp-gcp']},                                              # the shadow pool by label
+            {'runner_group_id': 6, 'runner_group_name': 'pnp-gcp'},              # the shadow group
+            {'runner_group_id': 1, 'runner_group_name': 'Default', 'labels': ['self-hosted'], 'runner_name': 'mac-1'},
+            {'runner_group_id': 5, 'runner_group_name': 'pnp-hosted', 'labels': ['pnp-8core'], 'runner_name': 'pnp-8core-1'},
+            {'runner_name': 'my-runner'},                                         # not of the hosted name form
+            {'labels': ['ubuntu-24.04', 'self-hosted']},
+            {'runner_group_id': False},
+        )
+        for change in cases:
+            r = surplus_record()
+            out = tempfile.mkdtemp(dir=self.tmp)
+            host = Host().add(r)
+            host.served[jobs_key(r)]['jobs'][1].update(change)
+            self.run_chunk(host, [row_of(r)], out=out)
+            self.assertEqual([ln['code'] for ln in self.ledger(out)[1]], ['RUNNER_NOT_AUTHORITATIVE'], change)
+            self.assertEqual(os.listdir(os.path.join(out, 'records')), [])
+
+
+class Pilot(Case):
+    """The committed pilot: the roster file, the workflow's pins and its refusal of any other roster."""
+    ROOT = os.path.dirname(os.path.dirname(HERE))
+    ROSTER = os.path.join(ROOT, 'reemit', 'pilot-roster.jsonl')
+    WORKFLOW = os.path.join(ROOT, '.github', 'workflows', 'reemit-v6.yml')
+
+    def pin(self, name):
+        for ln in open(self.WORKFLOW, encoding='utf-8'):
+            if ln.strip().startswith(name + ':'):
+                return ln.split(':', 1)[1].strip().strip("'")
+        return None
+
+    def test_workflow_pins_the_roster_and_the_producer(self):
+        raw = open(self.ROSTER, 'rb').read()
+        self.assertEqual(self.pin('PILOT_ROSTER_SHA256'), hashlib.sha256(raw).hexdigest())
+        self.assertEqual(self.pin('PILOT_ROWS'), '20')
+        self.assertEqual(self.pin('PRODUCER_BLOB'), PRODUCER)
+        self.assertEqual(len(reemit.load_roster(self.ROSTER, hashlib.sha256(raw).hexdigest(), 20)), 20)
+        text = open(self.WORKFLOW, encoding='utf-8').read()
+        self.assertIn('\non:\n  workflow_dispatch:\n\n', text)
+        self.assertNotIn('\n    inputs:', text)
+
+    def test_any_other_roster_refused(self):
+        raw = open(self.ROSTER, 'rb').read()
+        sha = hashlib.sha256(raw).hexdigest()
+        with self.assertRaises(reemit.Refused) as e:
+            reemit.load_roster(self.ROSTER, sha, 19)
+        self.assertEqual(str(e.exception), 'ROSTER_ROWS')
+        short = os.path.join(self.tmp, 'nineteen.jsonl')
+        open(short, 'wb').write(b''.join(raw.splitlines(True)[:19]))
+        for path, want in ((short, 'ROSTER_DIGEST'),):
+            with self.assertRaises(reemit.Refused) as e:
+                reemit.load_roster(path, sha, 20)
+            self.assertEqual(str(e.exception), want)
 
 
 if __name__ == '__main__':

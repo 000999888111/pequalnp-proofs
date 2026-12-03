@@ -1,37 +1,43 @@
-"""tools/reemit/reemit.py: re-emit the checker's v6 credit records for one chunk of a frozen roster, INSIDE a hosted run
-(.github/workflows/reemit-v6.yml). Standard library only.
+"""tools/reemit/reemit.py: THE BOUNDED PILOT. Re-emit the checker's v6 credit records for the founder-approved pilot roster,
+INSIDE a hosted run (.github/workflows/reemit-v6.yml, which pins the roster's sha256). Standard library only.
 
-  python3 -I -B -S tools/reemit/reemit.py --roster <roster.jsonl> --roster-sha256 <64 hex> --chunk-size <n>
+  python3 -I -B -S tools/reemit/reemit.py --roster <roster.jsonl> --roster-sha256 <64 hex> --rows <n> --chunk-size <n>
       --chunk-index <i> --producer <40 hex> --out <empty folder> --stage <empty folder>
 
-THE PRODUCER is tools/reemit/credit-record.py, byte-identical to open-goat/pequalnp tools/credit-record.py (its git
-object is the record's `producer` and must equal --producer), driven through the landed batch tool's paced host gate
+THE PRODUCER is tools/reemit/credit-record.py: the landed open-goat/pequalnp tools/credit-record.py (object e433e68f,
+its RD_WORKFLOW_BLOBS unchanged) plus ONE narrow parameter, gated_blob: the one workflow object this gate authenticated
+for the exact run, honored only when it equals the object the producer itself reads at that run's head. Its git object
+is the record's `producer` and must equal --producer. It is driven through the landed batch tool's paced host gate
 (tools/reemit/credit-record-batch.py Gate: one call a second, every call counted, host output never printed).
-THE ROSTER is refused whole (exit 2, nothing written) unless its sha256 is --roster-sha256, every line is a canonical
-JSON row of v6form.ROW_KEYS (pr, run, unit, kind, path, head: founder seat ruling hub 6b1189d996), and no pr and no
-run repeats. The chunk is rows [i*n, i*n+n): chunks of one size are disjoint by construction. n is at most MAX_CHUNK
-(the hosted token's hourly call budget at six calls a row for a one-attempt run).
-PER ROW, each check a typed code (CODES), the first that fails is the row's one error:
-  DERIVE (derive): the run is read and must be of the authoritative workflow, workflow_dispatch, of this repository;
-  every attempt's job list is read; an attempt is a candidate when it has exactly one successful 'check' job and
-  exactly one successful 'read' job (none: NO_SUCCESSFUL_JOBS); a candidate's read-job log is read in memory and
-  matches when its one READ-RECEIPT line names this pr and this head (none: NO_MATCHING_ATTEMPT, or RECEIPT_NOT_ONE
-  when a candidate's log had no single readable receipt; more than one: AMBIGUOUS_ATTEMPT). The matching attempt
-  gives the attempt and the check and read job ids; the reader decision is that receipt's own.
-  VERIFY: the chosen attempt is read and must be that run and attempt, on the default branch, completed with
-  success, its job list naming only that run and attempt; then the producer runs on the read job (it re-reads
-  nothing: every answer comes from the gate's cache) and its refusal is mapped to a code; then the record must pass
-  v6form.record_problems: the hub's v6 form, the accepted head equal to the roster head, the kind, k (derived), path
-  and unit equal to the roster's, the attempt and job ids equal to the derived ones, a cleared reader decision, the
-  strict receipt shape and the pinned producer.
+THE ROSTER is refused whole (exit 2, nothing written) unless its sha256 is --roster-sha256, it has exactly --rows rows,
+every line is a canonical JSON row of v6form.ROW_KEYS (pr, run, unit, kind, path, head: founder seat ruling hub
+6b1189d996), and no pr and no run repeats. The chunk is rows [i*n, i*n+n).
+PER ROW, BEFORE THE PRODUCER RUNS, each check a typed code (CODES), the first that fails is the row's one error:
+  a. THE RUN: authoritative.yml, workflow_dispatch, this repository (derive); the chosen attempt on the default branch,
+     that run and attempt, completed with success (check_attempt).
+  b. THE WORKFLOW OBJECT: authoritative.yml at the run's head is one of exactly PILOT_WORKFLOW_OBJECTS
+     (WORKFLOW_NOT_PILOT). The approved roster rows do not name it (they are six keys), so the object authenticated
+     here is bound per row in the ledger line ('workflow') and must be the record's workflow_blob.
+  c. THE RUNNER GROUP: every job of the chosen attempt ran on the authoritative hosted group: runner group 0 named
+     "GitHub Actions", the one label ubuntu-24.04, a runner name "GitHub Actions <n>", no shadow marker (pnp-gcp, group
+     6): the hub's eligibility() HOSTED-ONLY-1 gate (hub/lib/pnp/credit_batch.js) narrowed to its group 0 entry.
+     Anything else: RUNNER_NOT_AUTHORITATIVE.
+  d. THE HEAD: the attempt is derived (derive): an attempt with exactly one successful check and one successful read
+     job is a candidate (none: NO_SUCCESSFUL_JOBS); its read-job log, in memory only, matches when its one READ-RECEIPT
+     names this pr and this head (none: NO_MATCHING_ATTEMPT, or RECEIPT_NOT_ONE; more than one: AMBIGUOUS_ATTEMPT).
+Then the producer runs on the read job with gated_blob (it re-reads nothing: every answer comes from the gate's cache),
+its refusal mapped to a code, and the record must pass v6form.record_problems (the hub's v6 form, the roster's head,
+kind, k, path, unit and workflow object, the derived attempt and job ids, a cleared reader, the strict receipt shape,
+the pinned producer).
 A host 403 or 429 stops the chunk: every row after it is HOST_STOPPED. Any other host error is the row's HOST_ERROR.
 OUTPUT in --out, and nothing else:
   records/CREDIT-REC.<...>.json            each passing row's record, the producer's exact bytes, read-only
   CREDIT-MANIFEST.<12 hex>.jsonl           the hub's manifest form (credit_record.js manifestRecords), written by the
                                            landed batch tool's write_manifest; packet_sha256 is the roster's sha256
-  REEMIT-ROWS.<12 hex roster>.<n>.<i>.jsonl  one header line, then one typed line per roster row of the chunk:
-                                           {i, pr, run, status "ok", attempt, check_job, read_job, name, sha256}
-                                           or {i, pr, run, status "error", code}
+  REEMIT-ROWS.<12 hex roster>.<n>.<i>.jsonl  one header line (naming this hosted run), then one typed line per row:
+                                           {i, pr, run, status "ok", attempt, check_job, read_job, workflow, jobs,
+                                           name, sha256} (jobs: each job's id, name, labels and runner fields, the
+                                           job-group receipt) or {i, pr, run, status "error", code}
 The log, the run JSON and the receipt line are held in memory only and never printed, logged or written; a refused
 row's record is deleted from the stage. Prints ONE line of counts and codes. Exit 0 when the artifact is written.
 """
@@ -39,6 +45,18 @@ import hashlib, importlib.util, json, os, re, stat, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MAX_CHUNK = 120
+# The four authoritative.yml objects since ceef48b0 (5d381e34, 8beb57a9, d16d88e7, 55be704a): admitted ONLY by this gate,
+# per row, for the object read at that run's own head, and only behind the hosted runner-group gate.
+PILOT_WORKFLOW_OBJECTS = frozenset({
+    '5d381e34e3d605c928d8bf6b5819ca44ff72ad1f',
+    '8beb57a984c15a0d739db70e6f089139489ba3e0',
+    'd16d88e73f763a7c9717f59c50f36236cd818c10',
+    '55be704a4ff4116266e3013a9ddb1eeddb96f837',
+})
+HOSTED_GROUP = (0, 'GitHub Actions')     # credit_batch.js HOSTED "0|GitHub Actions": label ubuntu-24.04, name "GitHub Actions "
+HOSTED_LABEL = 'ubuntu-24.04'
+HOSTED_NAME_RE = re.compile(r'GitHub Actions [1-9][0-9]{0,19}')
+SHADOW_POOLS, SHADOW_GROUP_IDS = frozenset({'pnp-gcp'}), frozenset({6})
 ROWS_FORMAT = 'pnp.reemit-rows/1'
 
 
@@ -75,7 +93,8 @@ PRODUCER_CODES = (
 CODES = frozenset(c for _, c in PRODUCER_CODES) | {
     'ROW_FORM', 'RUN_FORM', 'RUN_NOT_THAT_ATTEMPT', 'RUN_NOT_AUTHORITATIVE', 'RUN_NOT_DISPATCH', 'RUN_REPO',
     'RUN_NOT_DEFAULT_BRANCH', 'RUN_NOT_SUCCESS', 'JOBS_FORM', 'JOBS_FOREIGN', 'NO_SUCCESSFUL_JOBS',
-    'NO_MATCHING_ATTEMPT', 'RECEIPT_NOT_ONE', 'AMBIGUOUS_ATTEMPT',
+    'NO_MATCHING_ATTEMPT', 'RECEIPT_NOT_ONE', 'AMBIGUOUS_ATTEMPT', 'WORKFLOW_NOT_PILOT',
+    'RUNNER_NOT_AUTHORITATIVE',
     'PRODUCER_OTHER', 'RECORD_NOT_JSON', 'RECORD_DIGEST', 'HOST_ERROR', 'HOST_STOPPED', 'INTERNAL'}
 CODE_RE = re.compile(r'[A-Z][A-Z0-9_]*(:[a-z0-9_.]+)?')   # a CODES member, or RECORD:<form field>
 
@@ -120,7 +139,7 @@ def host(fn):
         raise RowError('HOST_ERROR')
 
 
-def load_roster(path, want):
+def load_roster(path, want, nrows):
     try:
         with open(path, 'rb') as fh:
             raw = fh.read()
@@ -147,6 +166,8 @@ def load_roster(path, want):
         prs.add(row['pr'])
         runs.add(row['run'])
         rows.append(row)
+    if len(rows) != nrows:
+        raise Refused('ROSTER_ROWS')
     return rows
 
 
@@ -211,7 +232,7 @@ def derive(row, gate, prod):
         if p is None:
             unreadable += 1
         elif p.get('pr') == row['pr'] and p.get('head') == row['head']:
-            matches.append({'attempt': attempt, 'check_job': checks[0], 'read_job': reads[0]})
+            matches.append(({'attempt': attempt, 'check_job': checks[0], 'read_job': reads[0]}, jobs))
     if not candidates:
         raise RowError('NO_SUCCESSFUL_JOBS')
     if len(matches) > 1:
@@ -221,8 +242,25 @@ def derive(row, gate, prod):
     return matches[0]
 
 
+def hosted(jobs):
+    """c. Every job of the attempt on the authoritative hosted group, as credit_batch.js eligibility() reads it (its
+    "0|GitHub Actions" entry only). Returns the job-group receipt, or raises RUNNER_NOT_AUTHORITATIVE."""
+    out = []
+    for j in jobs:
+        labels, group = j.get('labels'), (j.get('runner_group_id'), j.get('runner_group_name'))
+        shadow = (isinstance(labels, list) and any(str(x) in SHADOW_POOLS for x in labels)
+                  or str(j.get('runner_group_name')) in SHADOW_POOLS or j.get('runner_group_id') in SHADOW_GROUP_IDS)
+        if (shadow or group != HOSTED_GROUP or isinstance(j.get('runner_group_id'), bool) or labels != [HOSTED_LABEL]
+                or not form.is_str(j.get('runner_name'), HOSTED_NAME_RE)):
+            raise RowError('RUNNER_NOT_AUTHORITATIVE')
+        out.append({'id': j['id'], 'name': j['name'], 'labels': labels, 'runner_name': j['runner_name'],
+                    'runner_group_id': j['runner_group_id'], 'runner_group_name': j['runner_group_name']})
+    return sorted(out, key=lambda x: x['id'])
+
+
 def check_attempt(row, d, gate):
-    """The chosen attempt, read and verified (kept in the gate's cache: the producer reads it from memory)."""
+    """a and b: the chosen attempt, read and verified, and the workflow object at its head (both kept in the gate's
+    cache: the producer reads them from memory). Returns the authenticated workflow object."""
     repo, run, attempt = form.REPO, row['run'], d['attempt']
     r = api(host(lambda: gate.fetch_cached('repos/%s/actions/runs/%d/attempts/%d' % (repo, run, attempt))), 'RUN_FORM')
     if r.get('id') != run or r.get('run_attempt') != attempt:
@@ -241,16 +279,25 @@ def check_attempt(row, d, gate):
         raise RowError('RUN_NOT_DEFAULT_BRANCH')
     if r.get('status') != 'completed' or r.get('conclusion') != 'success':
         raise RowError('RUN_NOT_SUCCESS')
+    head = r.get('head_sha')
+    if not form.is_str(head, form.H40):
+        raise RowError('RUN_FORM')
+    w = api(host(lambda: gate.fetch('repos/%s/contents/%s?ref=%s' % (repo, form.WORKFLOW, head))), 'RUN_FORM')
+    blob = w.get('sha')
+    if w.get('path') != form.WORKFLOW or w.get('type') != 'file' or blob not in PILOT_WORKFLOW_OBJECTS:
+        raise RowError('WORKFLOW_NOT_PILOT')
+    return blob
 
 
 def produce_row(row, gate, prod, stage, producer):
     """One row: (derived, name, bytes) of its record, or RowError(code)."""
     gate.forget()
-    d = derive(row, gate, prod)
-    check_attempt(row, d, gate)
+    d, jobs = derive(row, gate, prod)                # a (the run) and d (the head): the one matching attempt
+    blob = check_attempt(row, d, gate)               # a (that attempt) and b (the workflow object)
+    group = hosted(jobs)                             # c (the runner group)
     try:
         name, sha = host(lambda: prod.produce(form.REPO, str(row['pr']), str(row['run']), str(d['attempt']),
-                                              str(d['read_job']), stage, fetch=gate.fetch))
+                                              str(d['read_job']), stage, fetch=gate.fetch, gated_blob=blob))
     except prod.Refuse as e:
         why = str(e)
         raise RowError(next((c for s, c in PRODUCER_CODES if s in why), 'PRODUCER_OTHER'))
@@ -266,10 +313,10 @@ def produce_row(row, gate, prod, stage, producer):
         raise RowError('RECORD_NOT_JSON')
     if (form.canon(rec) + '\n').encode('utf-8') != data:
         raise RowError('RECORD_NOT_JSON')
-    bad = form.record_problems(rec, row, d, name, producer)
+    bad = form.record_problems(rec, row, dict(d, workflow=blob), name, producer)
     if bad:
         raise RowError('RECORD:' + bad[0])
-    return d, name, data
+    return dict(d, workflow=blob, jobs=group), name, data
 
 
 def run_values():
@@ -279,13 +326,15 @@ def run_values():
             'commit': g('GITHUB_SHA', r'[0-9a-f]{40}')}
 
 
-def reemit(roster, roster_sha, size, index, producer, out, stage, gate=None, prod=None):
+def reemit(roster, roster_sha, nrows, size, index, producer, out, stage, gate=None, prod=None):
     """Returns (summary line, exit code). Raises Refused before anything is written."""
     if not (form.is_str(roster_sha, form.H64) and form.is_str(producer, form.H40)):
         raise Refused('INPUT_FORM')
     if not (form.is_int(size, 1) and size <= MAX_CHUNK and form.is_int(index, 0)):
         raise Refused('CHUNK_FORM')
-    rows = load_roster(roster, roster_sha)
+    if not form.is_int(nrows, 1):
+        raise Refused('ROSTER_ROWS')
+    rows = load_roster(roster, roster_sha, nrows)
     first = size * index
     if first >= len(rows):
         raise Refused('CHUNK_OUT_OF_RANGE')
@@ -359,14 +408,14 @@ def reemit(roster, roster_sha, size, index, producer, out, stage, gate=None, pro
 
 def main(argv, out=print, **kw):
     a = dict(zip(argv[1::2], argv[2::2]))
-    want = ('--roster', '--roster-sha256', '--chunk-size', '--chunk-index', '--producer', '--out', '--stage')
-    if len(argv) != 15 or sorted(a) != sorted(want):
+    want = ('--roster', '--roster-sha256', '--rows', '--chunk-size', '--chunk-index', '--producer', '--out', '--stage')
+    if len(argv) != 17 or sorted(a) != sorted(want):
         out('REFUSED: usage: reemit.py ' + ' '.join(w + ' <v>' for w in want))
         return 2
     try:
-        size, index = (int(a[k]) if re.fullmatch(r'0|[1-9][0-9]{0,5}', a[k]) else -1
-                       for k in ('--chunk-size', '--chunk-index'))
-        line, rc = reemit(a['--roster'], a['--roster-sha256'], size, index, a['--producer'], a['--out'], a['--stage'], **kw)
+        nrows, size, index = (int(a[k]) if re.fullmatch(r'0|[1-9][0-9]{0,5}', a[k]) else -1
+                              for k in ('--rows', '--chunk-size', '--chunk-index'))
+        line, rc = reemit(a['--roster'], a['--roster-sha256'], nrows, size, index, a['--producer'], a['--out'], a['--stage'], **kw)
     except Refused as e:
         out('REFUSED: ' + str(e))
         return 2
