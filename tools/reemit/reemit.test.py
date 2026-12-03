@@ -86,10 +86,10 @@ def stamp(t, line):
 
 
 class Host:
-    """The fixture host: path -> answer bytes; a path not served answers HTTP 404. Counts every call."""
+    """The fixture host: path -> answer bytes; a path not served answers HTTP 404. Records every path requested."""
 
     def __init__(self):
-        self.served, self.fail = {}, {}
+        self.served, self.fail, self.calls = {}, {}, []
 
     def add(self, r, receipt_lines=None):
         run, att, repo = r['run_id'], r['run_attempt'], REPO
@@ -121,6 +121,7 @@ class Host:
         return self
 
     def call(self, path):
+        self.calls.append(path)
         if path in self.fail:
             return 1, b'', self.fail[path]
         if path not in self.served:
@@ -363,9 +364,18 @@ class Refusals(Case):
         self.assertEqual(self.verify(sha, path)[0], 0)
 
 
+def log_key(r):
+    return 'repos/%s/actions/jobs/%d/logs' % (REPO, r['read_job_id'])
+
+
+def logs_requested(host):
+    return [p for p in host.calls if p.endswith('/logs')]
+
+
 class Derivation(Case):
-    def test_picks_the_one_attempt_whose_receipt_names_pr_and_head(self):
-        """Attempt 1 has a failed read job, attempt 2 a receipt for another head, attempt 3 the accepted one."""
+    def test_binds_the_current_attempt_and_reads_no_earlier_log(self):
+        """Attempt 1 has a failed read job, attempt 2 a receipt for another head, attempt 3 (the run's current attempt)
+        the accepted one: attempt 3 is bound and no earlier attempt's log is ever requested."""
         base = fixture(0)
         a1, a2, a3 = attempt_of(base, 1), attempt_of(base, 2, head='a' * 40), attempt_of(base, 3)
         host = Host().add(a1).add(a2).add(a3)
@@ -376,13 +386,19 @@ class Derivation(Case):
         self.assertEqual({f: ln[f] for f in ('attempt', 'check_job', 'read_job')}, derived_of(a3))
         rec = json.loads(open(os.path.join(self.out, 'records', ln['name']), 'rb').read())
         self.assertEqual((rec['run_attempt'], rec['check_job_id'], rec['read_job_id']), (3, a3['check_job_id'], a3['read_job_id']))
+        self.assertEqual(logs_requested(host), [log_key(a3)])
         self.assertEqual(self.verify(sha, path)[0], 0)
 
-    def test_two_attempts_name_the_same_pr_and_head(self):
+    def test_two_attempts_name_the_same_pr_and_head_binds_the_current(self):
+        """No uniqueness by silence: only the current attempt is a candidate, so an earlier attempt naming the same pr
+        and head is neither read nor counted."""
         base = fixture(0)
-        host = Host().add(attempt_of(base, 1)).add(attempt_of(base, 2))
+        a1, a2 = attempt_of(base, 1), attempt_of(base, 2)
+        host = Host().add(a1).add(a2)
         rc, said, path, sha = self.run_chunk(host, [row_of(base)])
-        self.assertEqual(self.codes(), ['AMBIGUOUS_ATTEMPT'])
+        self.assertEqual(self.codes(), ['ok'], said)
+        self.assertEqual(self.ledger()[1][0]['attempt'], 2)
+        self.assertEqual(logs_requested(host), [log_key(a2)])
         self.assertEqual(self.verify(sha, path)[0], 0)
 
     def test_no_attempt_with_a_successful_check_and_read(self):
@@ -408,6 +424,120 @@ class Derivation(Case):
         lines[1] = form.canon(row)
         open(fp, 'w', encoding='utf-8').write('\n'.join(lines) + '\n')
         self.assertEqual(self.verify(sha, path), (2, 'REFUSED: a record fails the v6 form on workflow_blob'))
+
+
+class Authority(Case):
+    """og-checker 3183e8829281: hosted authority before any receipt access, and the current eligible attempt bound."""
+
+    def test_non_hosted_current_attempt_gets_no_log_fetched(self):
+        for which in (0, 1):     # the check job, then the read job, on the shadow pool
+            r = surplus_record()
+            out = tempfile.mkdtemp(dir=self.tmp)
+            host = Host().add(r)
+            host.served[jobs_key(r)]['jobs'][which].update(labels=['pnp-gcp'], runner_group_id=6,
+                                                           runner_group_name='pnp-gcp', runner_name='pnp-gcp-1')
+            self.run_chunk(host, [row_of(r)], out=out)
+            self.assertEqual([ln['code'] for ln in self.ledger(out)[1]], ['RUNNER_NOT_AUTHORITATIVE'], which)
+            self.assertEqual(logs_requested(host), [], which)
+
+    def test_non_hosted_extra_job_gets_no_log_fetched(self):
+        """Every job of the attempt, not only the check and read jobs."""
+        r = surplus_record()
+        host = Host().add(r)
+        extra = dict(host.served[jobs_key(r)]['jobs'][0], id=r['read_job_id'] + 1, name='extra', labels=['self-hosted'],
+                     runner_group_id=1, runner_group_name='Default', runner_name='mac-1')
+        host.served[jobs_key(r)]['jobs'].append(extra)
+        self.run_chunk(host, [row_of(r)])
+        self.assertEqual(self.codes(), ['RUNNER_NOT_AUTHORITATIVE'])
+        self.assertEqual(logs_requested(host), [])
+
+    def test_non_pilot_workflow_object_gets_no_log_fetched(self):
+        for blob in ('0123456789abcdef0123456789abcdef01234567', '45d8ad449ee9af2c870b0c8074b46740e5bb8d1c'):
+            r = surplus_record(blob=blob)
+            out = tempfile.mkdtemp(dir=self.tmp)
+            host = Host().add(r)
+            self.run_chunk(host, [row_of(r)], out=out)
+            self.assertEqual([ln['code'] for ln in self.ledger(out)[1]], ['WORKFLOW_NOT_PILOT'], blob)
+            self.assertEqual(logs_requested(host), [], blob)
+
+    def test_failed_current_attempt_gets_no_log_fetched(self):
+        r = fixture(0)
+        host = Host().add(r)
+        host.served[run_key(r)]['conclusion'] = 'failure'
+        self.run_chunk(host, [row_of(r)])
+        self.assertEqual(self.codes(), ['RUN_NOT_SUCCESS'])
+        self.assertEqual(logs_requested(host), [])
+
+    def test_match_only_at_an_earlier_attempt_refuses(self):
+        """Attempt 1's receipt names this pr and head; the current attempt 2 is eligible but its receipt names another
+        head. The row parks, and attempt 1's log is never requested."""
+        base = fixture(0)
+        a1, a2 = attempt_of(base, 1), attempt_of(base, 2, head='a' * 40)
+        host = Host().add(a1).add(a2)
+        rc, said, path, sha = self.run_chunk(host, [row_of(base)])
+        self.assertEqual(self.codes(), ['NO_MATCHING_ATTEMPT'])
+        self.assertEqual(logs_requested(host), [log_key(a2)])
+        self.assertEqual(os.listdir(os.path.join(self.out, 'records')), [])
+        self.assertEqual(self.verify(sha, path)[0], 0)
+
+    def test_ineligible_current_attempt_refuses_despite_an_earlier_match(self):
+        base = fixture(0)
+        a1, a2 = attempt_of(base, 1), attempt_of(base, 2)
+        host = Host().add(a1).add(a2)
+        host.served[run_key(a2) + '/jobs']['jobs'][1]['conclusion'] = 'failure'
+        self.run_chunk(host, [row_of(base)])
+        self.assertEqual(self.codes(), ['NO_SUCCESSFUL_JOBS'])
+        self.assertEqual(logs_requested(host), [])
+
+    def test_unreadable_current_attempt_log_refuses(self):
+        """Attempt 1 matches; the current attempt 2's log carries no receipt, or one that does not parse: refused,
+        never one match among several candidates."""
+        base = fixture(0)
+        for lines in ([], ['READ-RECEIPT {not json']):
+            a1, a2 = attempt_of(base, 1), attempt_of(base, 2)
+            out = tempfile.mkdtemp(dir=self.tmp)
+            host = Host().add(a1).add(a2, receipt_lines=lines)
+            self.run_chunk(host, [row_of(base)], out=out)
+            self.assertEqual([ln.get('code', 'ok') for ln in self.ledger(out)[1]], ['RECEIPT_NOT_ONE'], lines)
+            self.assertEqual(os.listdir(os.path.join(out, 'records')), [])
+
+    def test_run_whose_attempt_moves_mid_row_refuses(self):
+        r = fixture(0)
+        host = Host().add(r)
+        served, call = host.served, host.call
+        top = 'repos/%s/actions/runs/%d' % (REPO, r['run_id'])
+
+        def moving(path):
+            out = call(path)
+            if path.endswith('/logs'):
+                served[top] = dict(served[top], run_attempt=r['run_attempt'] + 1)
+            return out
+        host.call = moving
+        self.run_chunk(host, [row_of(r)])
+        self.assertEqual(self.codes(), ['RUN_ATTEMPT_MOVED'])
+        self.assertEqual(os.listdir(os.path.join(self.out, 'records')), [])
+
+    def test_happy_path_unchanged_and_authority_first(self):
+        """The record and ledger line as before, and the host sees the run, the attempt, the workflow object and the job
+        list before the one log, then the run again."""
+        r = fixture(0)
+        host = Host().add(r)
+        rc, said, path, sha = self.run_chunk(host, [row_of(r)])
+        self.assertEqual(self.codes(), ['ok'], said)
+        ln = self.ledger()[1][0]
+        self.assertEqual({f: ln[f] for f in ('attempt', 'check_job', 'read_job', 'workflow')},
+                         dict(derived_of(r), workflow=LIVE))
+        self.assertEqual([j['runner_group_name'] for j in ln['jobs']], ['GitHub Actions', 'GitHub Actions'])
+        got = json.loads(open(os.path.join(self.out, 'records', ln['name']), 'rb').read())
+        want = original(0)
+        for f in ('log_sha256', 'producer', 'produced_at', 'workflow_blob'):
+            got.pop(f), want.pop(f)
+        self.assertEqual(got, want)
+        top = 'repos/%s/actions/runs/%d' % (REPO, r['run_id'])
+        self.assertEqual(host.calls[:6], [top, run_key(r), 'repos/%s/contents/%s?ref=%s' % (REPO, form.WORKFLOW, r['run_head_sha']),
+                                          jobs_key(r), log_key(r), top])
+        self.assertEqual(logs_requested(host), [log_key(r)])
+        self.assertEqual(self.verify(sha, path)[0], 0)
 
 
 class Roster(Case):

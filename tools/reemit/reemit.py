@@ -12,19 +12,23 @@ is the record's `producer` and must equal --producer. It is driven through the l
 THE ROSTER is refused whole (exit 2, nothing written) unless its sha256 is --roster-sha256, it has exactly --rows rows,
 every line is a canonical JSON row of v6form.ROW_KEYS (pr, run, unit, kind, path, head: founder seat ruling hub
 6b1189d996), and no pr and no run repeats. The chunk is rows [i*n, i*n+n).
-PER ROW, BEFORE THE PRODUCER RUNS, each check a typed code (CODES), the first that fails is the row's one error:
-  a. THE RUN: authoritative.yml, workflow_dispatch, this repository (derive); the chosen attempt on the default branch,
-     that run and attempt, completed with success (check_attempt).
+PER ROW, BEFORE THE PRODUCER RUNS, each check a typed code (CODES), the first that fails is the row's one error. The
+ONE attempt bound is the run's CURRENT attempt (the run's run_attempt as read now); no earlier attempt is read. Its
+authority is checked from API metadata ONLY, and no job log is requested until every one of a, b and c has passed:
+  a. THE RUN: authoritative.yml, workflow_dispatch, this repository (run_now); the current attempt on the default
+     branch, that run and attempt, completed with success, its head 40 hex (check_attempt).
   b. THE WORKFLOW OBJECT: authoritative.yml at the run's head is one of exactly PILOT_WORKFLOW_OBJECTS
      (WORKFLOW_NOT_PILOT). The approved roster rows do not name it (they are six keys), so the object authenticated
      here is bound per row in the ledger line ('workflow') and must be the record's workflow_blob.
-  c. THE RUNNER GROUP: every job of the chosen attempt ran on the authoritative hosted group: runner group 0 named
+  c. THE RUNNER GROUP: every job of the current attempt ran on the authoritative hosted group: runner group 0 named
      "GitHub Actions", the one label ubuntu-24.04, a runner name "GitHub Actions <n>", no shadow marker (pnp-gcp, group
      6): the hub's eligibility() HOSTED-ONLY-1 gate (hub/lib/pnp/credit_batch.js) narrowed to its group 0 entry.
-     Anything else: RUNNER_NOT_AUTHORITATIVE.
-  d. THE HEAD: the attempt is derived (derive): an attempt with exactly one successful check and one successful read
-     job is a candidate (none: NO_SUCCESSFUL_JOBS); its read-job log, in memory only, matches when its one READ-RECEIPT
-     names this pr and this head (none: NO_MATCHING_ATTEMPT, or RECEIPT_NOT_ONE; more than one: AMBIGUOUS_ATTEMPT).
+     Anything else: RUNNER_NOT_AUTHORITATIVE. Then exactly one successful check and one successful read job
+     (else NO_SUCCESSFUL_JOBS).
+  d. THE HEAD (derive): only now is the current attempt's read-job log fetched, in memory only; it must carry exactly
+     one READ-RECEIPT that parses (else RECEIPT_NOT_ONE) and names this pr and this head (else NO_MATCHING_ATTEMPT,
+     also when such a receipt exists only at an earlier attempt). Then the run is read again and must still be at the
+     same attempt (else RUN_ATTEMPT_MOVED). Any unreadable state refuses; there is never a choice among candidates.
 Then the producer runs on the read job with gated_blob (it re-reads nothing: every answer comes from the gate's cache),
 its refusal mapped to a code, and the record must pass v6form.record_problems (the hub's v6 form, the roster's head,
 kind, k, path, unit and workflow object, the derived attempt and job ids, a cleared reader, the strict receipt shape,
@@ -93,7 +97,7 @@ PRODUCER_CODES = (
 CODES = frozenset(c for _, c in PRODUCER_CODES) | {
     'ROW_FORM', 'RUN_FORM', 'RUN_NOT_THAT_ATTEMPT', 'RUN_NOT_AUTHORITATIVE', 'RUN_NOT_DISPATCH', 'RUN_REPO',
     'RUN_NOT_DEFAULT_BRANCH', 'RUN_NOT_SUCCESS', 'JOBS_FORM', 'JOBS_FOREIGN', 'NO_SUCCESSFUL_JOBS',
-    'NO_MATCHING_ATTEMPT', 'RECEIPT_NOT_ONE', 'AMBIGUOUS_ATTEMPT', 'WORKFLOW_NOT_PILOT',
+    'NO_MATCHING_ATTEMPT', 'RECEIPT_NOT_ONE', 'RUN_ATTEMPT_MOVED', 'WORKFLOW_NOT_PILOT',
     'RUNNER_NOT_AUTHORITATIVE',
     'PRODUCER_OTHER', 'RECORD_NOT_JSON', 'RECORD_DIGEST', 'HOST_ERROR', 'HOST_STOPPED', 'INTERNAL'}
 CODE_RE = re.compile(r'[A-Z][A-Z0-9_]*(:[a-z0-9_.]+)?')   # a CODES member, or RECORD:<form field>
@@ -204,8 +208,8 @@ def receipt(log, prod):
         return None
 
 
-def derive(row, gate, prod):
-    """{attempt, check_job, read_job} of the one attempt whose read job's receipt names this pr and head."""
+def run_now(row, gate):
+    """a (the run): the run as read now, a real host call each time. Returns its current run_attempt."""
     repo, run = form.REPO, row['run']
     r = api(host(lambda: gate.fetch_cached('repos/%s/actions/runs/%d' % (repo, run))), 'RUN_FORM')
     if r.get('id') != run:
@@ -217,29 +221,10 @@ def derive(row, gate, prod):
     rrepo = r.get('repository') if isinstance(r.get('repository'), dict) else {}
     if rrepo.get('full_name') not in (None, repo):
         raise RowError('RUN_REPO')
-    last = r.get('run_attempt')
-    if not (form.is_int(last, 1) and last <= 50):
+    current = r.get('run_attempt')
+    if not (form.is_int(current, 1) and current <= 50):
         raise RowError('RUN_FORM')
-    candidates, matches, unreadable = 0, [], 0
-    for attempt in range(1, last + 1):
-        jobs = jobs_of(gate, run, attempt)
-        ok = lambda name: [j.get('id') for j in jobs if j.get('name') == name and j.get('conclusion') == 'success']
-        checks, reads = ok('check'), ok('read')
-        if len(checks) != 1 or len(reads) != 1 or not all(form.is_int(x, 1) for x in checks + reads):
-            continue
-        candidates += 1
-        p = receipt(host(lambda: gate.fetch_cached('repos/%s/actions/jobs/%d/logs' % (repo, reads[0]))), prod)
-        if p is None:
-            unreadable += 1
-        elif p.get('pr') == row['pr'] and p.get('head') == row['head']:
-            matches.append(({'attempt': attempt, 'check_job': checks[0], 'read_job': reads[0]}, jobs))
-    if not candidates:
-        raise RowError('NO_SUCCESSFUL_JOBS')
-    if len(matches) > 1:
-        raise RowError('AMBIGUOUS_ATTEMPT')
-    if not matches:
-        raise RowError('RECEIPT_NOT_ONE' if unreadable else 'NO_MATCHING_ATTEMPT')
-    return matches[0]
+    return current
 
 
 def hosted(jobs):
@@ -258,10 +243,10 @@ def hosted(jobs):
     return sorted(out, key=lambda x: x['id'])
 
 
-def check_attempt(row, d, gate):
-    """a and b: the chosen attempt, read and verified, and the workflow object at its head (both kept in the gate's
-    cache: the producer reads them from memory). Returns the authenticated workflow object."""
-    repo, run, attempt = form.REPO, row['run'], d['attempt']
+def check_attempt(row, attempt, gate):
+    """a and b: the attempt, read and verified, and the workflow object at its head (both kept in the gate's cache: the
+    producer reads them from memory). Returns the authenticated workflow object."""
+    repo, run = form.REPO, row['run']
     r = api(host(lambda: gate.fetch_cached('repos/%s/actions/runs/%d/attempts/%d' % (repo, run, attempt))), 'RUN_FORM')
     if r.get('id') != run or r.get('run_attempt') != attempt:
         raise RowError('RUN_NOT_THAT_ATTEMPT')
@@ -289,12 +274,34 @@ def check_attempt(row, d, gate):
     return blob
 
 
+def derive(row, gate, prod):
+    """The run's CURRENT attempt, bound only when its authority (a, b, c) passes from metadata BEFORE its one read log
+    is fetched, its one receipt names this pr and head, and the run is still at that attempt after the log read.
+    Returns ({attempt, check_job, read_job}, workflow object, job-group receipt)."""
+    repo, run = form.REPO, row['run']
+    attempt = run_now(row, gate)                     # a (the run): the current attempt, as read now
+    blob = check_attempt(row, attempt, gate)         # a (that attempt) and b (the workflow object)
+    jobs = jobs_of(gate, run, attempt)
+    group = hosted(jobs)                             # c (the runner group), every job of the attempt
+    ok = lambda name: [j.get('id') for j in jobs if j.get('name') == name and j.get('conclusion') == 'success']
+    checks, reads = ok('check'), ok('read')
+    if len(checks) != 1 or len(reads) != 1 or not all(form.is_int(x, 1) for x in checks + reads):
+        raise RowError('NO_SUCCESSFUL_JOBS')
+    # d (the head): the first receipt access of the row, for the one attempt that may be bound.
+    p = receipt(host(lambda: gate.fetch_cached('repos/%s/actions/jobs/%d/logs' % (repo, reads[0]))), prod)
+    if p is None:
+        raise RowError('RECEIPT_NOT_ONE')
+    if p.get('pr') != row['pr'] or p.get('head') != row['head']:
+        raise RowError('NO_MATCHING_ATTEMPT')
+    if run_now(row, gate) != attempt:                # the run moved to another attempt between the reads
+        raise RowError('RUN_ATTEMPT_MOVED')
+    return {'attempt': attempt, 'check_job': checks[0], 'read_job': reads[0]}, blob, group
+
+
 def produce_row(row, gate, prod, stage, producer):
     """One row: (derived, name, bytes) of its record, or RowError(code)."""
     gate.forget()
-    d, jobs = derive(row, gate, prod)                # a (the run) and d (the head): the one matching attempt
-    blob = check_attempt(row, d, gate)               # a (that attempt) and b (the workflow object)
-    group = hosted(jobs)                             # c (the runner group)
+    d, blob, group = derive(row, gate, prod)         # a, b, c from metadata, then d: the current attempt only
     try:
         name, sha = host(lambda: prod.produce(form.REPO, str(row['pr']), str(row['run']), str(d['attempt']),
                                               str(d['read_job']), stage, fetch=gate.fetch, gated_blob=blob))
