@@ -1,0 +1,110 @@
+# RE-EMIT of the checker's v6 credit records for already-accepted proofs (og-checker design YES, og 6b1183e22246; founder
+# seat hub 6b1184c446 item 4). Started by hand (workflow_dispatch) from the default branch, for ONE chunk of the frozen
+# roster reemit/roster.jsonl committed at the dispatched commit (one canonical JSON row per pull request:
+# tools/reemit/v6form.py ROW_KEYS).
+#
+# Inputs: roster_sha256, the sha256 of that roster file (the job refuses any other bytes); chunk_size and chunk_index,
+# the chunk being rows [index*size, index*size+size). Chunks of one size are disjoint by construction; the first-20
+# readback is chunk_size 20, chunk_index 0. size is at most 150: five API calls a row, inside the job token's hourly budget.
+#
+# What runs: tools/reemit/reemit.py, which drives the landed producer tools/reemit/credit-record.py (byte-identical to
+# open-goat/pequalnp tools/credit-record.py; its git object is pinned below and is each record's `producer`) through the
+# landed batch tool's paced gate. Per row it reads the run attempt, its job list and the READ job's log through the API and
+# verifies the run (authoritative.yml, workflow_dispatch, default branch, the exact attempt, success), the check job and
+# read job ids, and the accepted head (the read receipt's head must equal the roster head), then builds the v6 record and
+# validates it against the hub's form. Every failure is one typed code in the row ledger.
+#
+# What leaves: ONE artifact holding the typed v6 records, the hub-form manifest and the typed row ledger, checked by
+# tools/reemit/verify-artifact.py before upload. The log, the run JSON and the receipt line live in memory only: no raw
+# log line, blob, pull request body or anything contributor-written reaches an output, the step summary or this log.
+# Nothing of a contributor is checked out (sparse: /tools/reemit/ and /reemit/ only) and nothing of one runs.
+name: reemit-v6
+
+on:
+  workflow_dispatch:
+    inputs:
+      roster_sha256:
+        description: sha256 of reemit/roster.jsonl at the dispatched commit (64 hex)
+        required: true
+        type: string
+      chunk_size:
+        description: Rows per chunk, 1 to 150 (the first-20 readback is 20)
+        required: true
+        type: string
+      chunk_index:
+        description: Chunk number from 0; the chunk is rows [index*size, index*size+size)
+        required: true
+        type: string
+
+# Least privilege: read this repository's code and its own Actions runs and logs. No secret is used.
+permissions:
+  actions: read
+  contents: read
+
+# One chunk at a time, so the chunks share one hourly call budget in order and never race.
+concurrency:
+  group: reemit-v6
+  cancel-in-progress: false
+
+jobs:
+  reemit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      # Inputs reach the scripts only as environment variables, checked by the first step; never pasted into a script.
+      ROSTER_SHA256: ${{ inputs.roster_sha256 }}
+      CHUNK_SIZE: ${{ inputs.chunk_size }}
+      CHUNK_INDEX: ${{ inputs.chunk_index }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      # THE AUTHENTICATED PRODUCER: the git object of tools/reemit/credit-record.py, equal to open-goat/pequalnp
+      # tools/credit-record.py at a2602a8899 (ROW5-CREDIT-SHARDED). A producer change is a reviewed change of this line.
+      PRODUCER_BLOB: e433e68fbf38d342ddb854885272a9481d22f5e4
+      # The landed batch tool (open-goat/pequalnp tools/credit-record-batch.py at 226fb1bf39), whose gate and manifest writer run here.
+      BATCH_BLOB: d1cce76c1bc6c96ad3474936a0a9e5171954ffbe
+    steps:
+      - name: Refuse malformed inputs and a run from another branch
+        run: |
+          set +x -euo pipefail
+          printf '%s' "$ROSTER_SHA256" | grep -Eqx '[0-9a-f]{64}' || { echo "REFUSED: roster_sha256 must be 64 hex"; exit 1; }
+          printf '%s' "$CHUNK_SIZE" | grep -Eqx '[1-9][0-9]{0,2}' && [ "$CHUNK_SIZE" -le 150 ] || { echo "REFUSED: chunk_size must be 1 to 150"; exit 1; }
+          printf '%s' "$CHUNK_INDEX" | grep -Eqx '0|[1-9][0-9]{0,4}' || { echo "REFUSED: chunk_index must be a number from 0"; exit 1; }
+          [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ] || { echo "REFUSED: start this run from $DEFAULT_BRANCH"; exit 1; }
+      - name: Check out the pinned re-emit tools and the frozen roster
+        run: |
+          set +x -euo pipefail
+          git init -q "$RUNNER_TEMP/base"
+          git -C "$RUNNER_TEMP/base" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -C "$RUNNER_TEMP/base" config remote.origin.promisor true
+          git -C "$RUNNER_TEMP/base" sparse-checkout set --no-cone '/tools/reemit/' '/reemit/'
+          git -C "$RUNNER_TEMP/base" fetch -q --no-tags --filter=blob:none --depth 1 origin "$GITHUB_SHA"
+          git -C "$RUNNER_TEMP/base" checkout -q --detach FETCH_HEAD
+          [ "$(git -C "$RUNNER_TEMP/base" rev-parse HEAD)" = "$GITHUB_SHA" ] || { echo "REFUSED: the checkout is not the dispatched commit"; exit 1; }
+          [ "$(git -C "$RUNNER_TEMP/base" hash-object tools/reemit/credit-record.py)" = "$PRODUCER_BLOB" ] || { echo "REFUSED: the producer is not the pinned object"; exit 1; }
+          [ "$(git -C "$RUNNER_TEMP/base" hash-object tools/reemit/credit-record-batch.py)" = "$BATCH_BLOB" ] || { echo "REFUSED: the batch tool is not the pinned object"; exit 1; }
+          [ "$(sha256sum "$RUNNER_TEMP/base/reemit/roster.jsonl" | cut -d' ' -f1)" = "$ROSTER_SHA256" ] || { echo "REFUSED: the roster is not the dispatched digest"; exit 1; }
+      - name: Re-emit the chunk
+        env:
+          # The job's own short-lived token: actions read and contents read on this repository only.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +x -euo pipefail
+          mkdir "$RUNNER_TEMP/out" "$RUNNER_TEMP/stage"
+          # reemit.py prints ONE line of counts and typed codes; it never prints a host answer.
+          python3 -I -B -S "$RUNNER_TEMP/base/tools/reemit/reemit.py" --roster "$RUNNER_TEMP/base/reemit/roster.jsonl" \
+            --roster-sha256 "$ROSTER_SHA256" --chunk-size "$CHUNK_SIZE" --chunk-index "$CHUNK_INDEX" \
+            --producer "$PRODUCER_BLOB" --out "$RUNNER_TEMP/out" --stage "$RUNNER_TEMP/stage" | tee -a "$GITHUB_STEP_SUMMARY"
+          rmdir "$RUNNER_TEMP/stage"
+      - name: Verify the artifact as the drain will
+        run: |
+          set +x -euo pipefail
+          python3 -I -B -S "$RUNNER_TEMP/base/tools/reemit/verify-artifact.py" --dir "$RUNNER_TEMP/out" \
+            --roster-sha256 "$ROSTER_SHA256" --producer "$PRODUCER_BLOB" --roster "$RUNNER_TEMP/base/reemit/roster.jsonl" \
+            | tee -a "$GITHUB_STEP_SUMMARY" | grep -q '^VERIFIED '
+      - name: Upload the records, the manifest and the row ledger
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: reemit-v6-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          include-hidden-files: false
+          retention-days: 14
