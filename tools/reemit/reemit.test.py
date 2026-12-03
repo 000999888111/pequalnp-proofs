@@ -182,10 +182,21 @@ class Parser(Case):
         self.assertEqual((got['kind'], got['k'], got['path'], got['missing']), ('surplus', None, r['path'], []))
         self.assertEqual(self.verify(sha, path)[0], 0)
 
-    def test_surplus_on_a_workflow_object_the_producer_does_not_know(self):
-        """THE OPEN POINT: authoritative.yml 55be704a (live since 1 Dec 12:28Z, so every surplus receipt run) is not in
-        the landed producer's RD_WORKFLOW_BLOBS, so it refuses every such run until a reviewed producer adds it."""
+    def test_surplus_on_the_live_workflow_object(self):
+        """authoritative.yml 55be704a (live since 1 Dec 12:28Z, so every surplus receipt run) is in the producer's
+        RD_WORKFLOW_BLOBS since 59b6599aee (producer 21f6d839): its surplus run produces a record."""
         r = surplus_record(blob='55be704a4ff4116266e3013a9ddb1eeddb96f837')
+        rc, said, path, sha = self.run_chunk(Host().add(r), [row_of(r)])
+        self.assertEqual(self.codes(), ['ok'], said)
+        name = os.listdir(os.path.join(self.out, 'records'))[0]
+        got = json.loads(open(os.path.join(self.out, 'records', name), 'rb').read())
+        self.assertEqual((got['kind'], got['k'], got['workflow_blob'], got['producer']),
+                         ('surplus', None, '55be704a4ff4116266e3013a9ddb1eeddb96f837', PRODUCER))
+        self.assertEqual(self.verify(sha, path)[0], 0)
+
+    def test_workflow_object_outside_the_producer_set(self):
+        """A run after the RD cutoff on an authoritative.yml object the producer does not list is still refused."""
+        r = surplus_record(blob='0123456789abcdef0123456789abcdef01234567')
         self.run_chunk(Host().add(r), [row_of(r)])
         self.assertEqual(self.codes(), ['PRODUCER_WORKFLOW_OBJECT'])
 

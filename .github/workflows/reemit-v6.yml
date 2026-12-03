@@ -57,8 +57,8 @@ jobs:
       CHUNK_INDEX: ${{ inputs.chunk_index }}
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       # THE AUTHENTICATED PRODUCER: the git object of tools/reemit/credit-record.py, equal to open-goat/pequalnp
-      # tools/credit-record.py at a2602a8899 (ROW5-CREDIT-SHARDED). A producer change is a reviewed change of this line.
-      PRODUCER_BLOB: e433e68fbf38d342ddb854885272a9481d22f5e4
+      # tools/credit-record.py at 59b6599aee (producer-workflow-objects, og review 6b11888a392fdb23af62bd20). A producer change is a reviewed change of this line.
+      PRODUCER_BLOB: 21f6d8397b0ff8c315249e6923e50991b746a307
       # The landed batch tool (open-goat/pequalnp tools/credit-record-batch.py at 226fb1bf39), whose gate and manifest writer run here.
       BATCH_BLOB: d1cce76c1bc6c96ad3474936a0a9e5171954ffbe
     steps:
