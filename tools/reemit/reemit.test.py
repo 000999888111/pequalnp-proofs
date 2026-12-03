@@ -48,9 +48,24 @@ def surplus_record(blob='ceef48b058087ed09062fa84d26bd57320e37b0c'):
 
 
 def row_of(r):
-    return {'pr': r['pr'], 'run': r['run_id'], 'attempt': r['run_attempt'], 'check_job': r['check_job_id'],
-            'read_job': r['read_job_id'], 'unit': r['gap'], 'kind': 'surplus' if r['kind'] == 'surplus' else 'check',
-            'k': r['k'], 'path': r['path'], 'head': r['head'], 'reader': r['reader']['decision']}
+    """The roster row the Mac holds: six keys (founder seat ruling hub 6b1189d996)."""
+    return {'pr': r['pr'], 'run': r['run_id'], 'unit': r['gap'], 'kind': 'surplus' if r['kind'] == 'surplus' else 'check',
+            'path': r['path'], 'head': r['head']}
+
+
+def attempt_of(r, attempt, head=None):
+    """Another attempt of the same run: its own job ids, its receipt naming that attempt (and `head`, when given)."""
+    r = copy.deepcopy(r)
+    cj, rj = r['check_job_id'] + 10 * attempt, r['read_job_id'] + 10 * attempt
+    r.update(run_attempt=attempt, check_job_id=cj, read_job_id=rj, job_id=rj)
+    r['payload'].update(run_attempt=attempt)
+    if head:
+        r['payload']['head'] = r['payload']['check']['head'] = r['head'] = head
+    return r
+
+
+def derived_of(r):
+    return {'attempt': r['run_attempt'], 'check_job': r['check_job_id'], 'read_job': r['read_job_id']}
 
 
 def stamp(t, line):
@@ -82,6 +97,8 @@ class Host:
         jobs = {'jobs': [job(r['check_job_id'], 'check', r['run_started_at'], r['check_completed_at']),
                          job(r['read_job_id'], 'read', r['check_completed_at'], r['run_updated_at'])]}
         s = self.served
+        top = s.setdefault('repos/%s/actions/runs/%d' % (repo, run), dict(runj))
+        top['run_attempt'] = max(top['run_attempt'], att)
         s['repos/%s/actions/runs/%d/attempts/%d' % (repo, run, att)] = runj
         s['repos/%s/actions/runs/%d/attempts/%d/jobs' % (repo, run, att)] = jobs
         s['repos/%s/compare/main...%s' % (repo, r['run_head_sha'])] = {'status': 'behind', 'ahead_by': 0}
@@ -124,7 +141,7 @@ class Case(unittest.TestCase):
             fh.write(data)
         return p, hashlib.sha256(data).hexdigest()
 
-    def run_chunk(self, host, rows, size=150, index=0, out=None):
+    def run_chunk(self, host, rows, size=120, index=0, out=None):
         path, sha = self.roster(rows)
         gate = reemit.RunGate(call=host.call, clock=lambda: 0.0, sleep=lambda s: None)
         said = []
@@ -162,6 +179,8 @@ class Parser(Case):
         rc, said, path, sha = self.run_chunk(host, [row_of(r) for r in recs])
         self.assertEqual(rc, 0, said)
         self.assertEqual(self.codes(), ['ok', 'ok'])
+        self.assertEqual([{f: ln[f] for f in ('attempt', 'check_job', 'read_job')} for ln in self.ledger()[1]],
+                         [derived_of(r) for r in recs])
         for r in recs:
             name = 'CREDIT-REC.%s.%d.%d.%d.%d.json' % (REPO.replace('/', '_'), r['pr'], r['run_id'], r['run_attempt'], r['job_id'])
             got = json.loads(open(os.path.join(self.out, 'records', name), 'rb').read())
@@ -242,39 +261,43 @@ class Refusals(Case):
             s['repos/%s/compare/main...%s' % (REPO, r['run_head_sha'])] = {'status': 'ahead', 'ahead_by': 1}
         self.assertEqual(refused(self, m), 'PRODUCER_HEAD_NOT_ON_DEFAULT')
 
-    def test_check_job_mismatch(self):
-        self.assertEqual(refused(self, mutate_row=lambda row: row.update(check_job=row['check_job'] + 1)),
-                         'CHECK_JOB_MISMATCH')
-
-    def test_read_job_mismatch(self):
-        self.assertEqual(refused(self, mutate_row=lambda row: row.update(read_job=row['read_job'] + 1)),
-                         'READ_JOB_MISMATCH')
+    def test_no_successful_check_and_read_job(self):
+        def m(s, r):
+            s[run_key(r) + '/jobs']['jobs'][1]['conclusion'] = 'failure'
+        self.assertEqual(refused(self, m), 'NO_SUCCESSFUL_JOBS')
 
     def test_jobs_of_another_attempt(self):
         def m(s, r):
             s[run_key(r) + '/jobs']['jobs'][0]['run_attempt'] = 2
         self.assertEqual(refused(self, m), 'JOBS_FOREIGN')
 
-    def test_accepted_head_is_not_the_roster_head(self):
-        self.assertEqual(refused(self, mutate_row=lambda row: row.update(head='0' * 40)), 'RECORD:head')
+    def test_no_attempt_whose_receipt_names_the_roster_head(self):
+        self.assertEqual(refused(self, mutate_row=lambda row: row.update(head='0' * 40)), 'NO_MATCHING_ATTEMPT')
 
-    def test_reader_decision_is_not_the_roster_reader(self):
-        self.assertEqual(refused(self, mutate_row=lambda row: row.update(reader='UNION')), 'RECORD:reader')
+    def test_no_attempt_whose_receipt_names_the_pr(self):
+        self.assertEqual(refused(self, mutate_row=lambda row: row.update(pr=row['pr'] + 1)), 'NO_MATCHING_ATTEMPT')
+
+    def test_reader_decision_not_cleared(self):
+        def line(r):
+            p = copy.deepcopy(r['payload'])
+            p['classes'], p['decision'] = ['unlisted'], 'UNION'
+            return ['READ-RECEIPT ' + form.canon(p)]
+        self.assertEqual(refused(self, receipt_lines=line), 'RECORD:reader')
 
     def test_k_is_not_the_roster_k(self):
         self.assertEqual(refused(self, mutate_row=lambda row: row.update(
-            k=8, path='lean/PEqualNP/Outside/V_meta_70768__k8.lean')), 'RECORD:path')
+            path='lean/PEqualNP/Outside/V_meta_70768__k8.lean')), 'RECORD:path')
 
     def test_surplus_row_on_a_value_record(self):
         self.assertEqual(refused(self, mutate_row=lambda row: row.update(
-            kind='surplus', k=None, path='lean/PEqualNP/Outside/L_meta_70768.lean')), 'RECORD:path')
+            kind='surplus', path='lean/PEqualNP/Outside/L_meta_70768.lean')), 'RECORD:path')
 
     def test_unit_is_not_the_roster_unit(self):
         self.assertEqual(refused(self, mutate_row=lambda row: row.update(unit='L-meta-1')), 'RECORD:gap')
 
     def test_two_receipt_lines(self):
         line = lambda r: ['READ-RECEIPT ' + form.canon(r['payload'])] * 2
-        self.assertEqual(refused(self, receipt_lines=line), 'PRODUCER_RECEIPT_COUNT')
+        self.assertEqual(refused(self, receipt_lines=line), 'RECEIPT_NOT_ONE')
 
     def test_receipt_with_a_planted_field(self):
         """A receipt carrying a key outside the read-receipt form (here holding MARKER) is refused, and its record
@@ -291,8 +314,7 @@ class Refusals(Case):
             p['classes'], p['decision'] = [MARKER], 'UNION'
             p['authorized'] = p['authorized'] + [MARKER]
             return ['READ-RECEIPT ' + form.canon(p)]
-        self.assertEqual(refused(self, receipt_lines=line, mutate_row=lambda row: row.update(reader='UNION')),
-                         'RECORD:payload.authorized')
+        self.assertEqual(refused(self, receipt_lines=line), 'RECORD:payload.authorized')
 
     def test_host_error_on_the_log(self):
         self.assertEqual(refused(self, lambda s, r: s.pop('repos/%s/actions/jobs/%d/logs' % (REPO, r['read_job_id']))),
@@ -301,10 +323,58 @@ class Refusals(Case):
     def test_rate_limit_stops_the_rest_of_the_chunk(self):
         a, b = fixture(0), fixture(1)
         host = Host().add(a).add(b)
-        host.fail[run_key(a)] = b'gh: API rate limit exceeded (HTTP 403)'
+        host.fail['repos/%s/actions/runs/%d' % (REPO, a['run_id'])] = b'gh: API rate limit exceeded (HTTP 403)'
         rc, said, path, sha = self.run_chunk(host, [row_of(a), row_of(b)])
         self.assertEqual(self.codes(), ['HOST_STOPPED', 'HOST_STOPPED'])
         self.assertEqual(self.verify(sha, path)[0], 0)
+
+
+class Derivation(Case):
+    def test_picks_the_one_attempt_whose_receipt_names_pr_and_head(self):
+        """Attempt 1 has a failed read job, attempt 2 a receipt for another head, attempt 3 the accepted one."""
+        base = fixture(0)
+        a1, a2, a3 = attempt_of(base, 1), attempt_of(base, 2, head='a' * 40), attempt_of(base, 3)
+        host = Host().add(a1).add(a2).add(a3)
+        host.served[run_key(a1) + '/jobs']['jobs'][1]['conclusion'] = 'failure'
+        rc, said, path, sha = self.run_chunk(host, [row_of(base)])
+        self.assertEqual(self.codes(), ['ok'], said)
+        ln = self.ledger()[1][0]
+        self.assertEqual({f: ln[f] for f in ('attempt', 'check_job', 'read_job')}, derived_of(a3))
+        rec = json.loads(open(os.path.join(self.out, 'records', ln['name']), 'rb').read())
+        self.assertEqual((rec['run_attempt'], rec['check_job_id'], rec['read_job_id']), (3, a3['check_job_id'], a3['read_job_id']))
+        self.assertEqual(self.verify(sha, path)[0], 0)
+        self.assertEqual(self.verify(sha)[0], 0)
+
+    def test_two_attempts_name_the_same_pr_and_head(self):
+        base = fixture(0)
+        host = Host().add(attempt_of(base, 1)).add(attempt_of(base, 2))
+        rc, said, path, sha = self.run_chunk(host, [row_of(base)])
+        self.assertEqual(self.codes(), ['AMBIGUOUS_ATTEMPT'])
+        self.assertEqual(self.verify(sha, path)[0], 0)
+
+    def test_no_attempt_with_a_successful_check_and_read(self):
+        base = fixture(0)
+        a1, a2 = attempt_of(base, 1), attempt_of(base, 2)
+        host = Host().add(a1).add(a2)
+        host.served[run_key(a1) + '/jobs']['jobs'][0]['conclusion'] = 'failure'
+        host.served[run_key(a2) + '/jobs']['jobs'][1]['conclusion'] = 'cancelled'
+        self.run_chunk(host, [row_of(base)])
+        self.assertEqual(self.codes(), ['NO_SUCCESSFUL_JOBS'])
+
+    def test_ledger_ids_must_be_the_records(self):
+        """The verifier binds the derived ids: a ledger line naming another attempt is refused."""
+        base = fixture(0)
+        rc, said, path, sha = self.run_chunk(Host().add(base), [row_of(base)])
+        self.assertEqual(self.verify(sha, path)[0], 0)
+        name = [n for n in os.listdir(self.out) if n.startswith('REEMIT-ROWS.')][0]
+        fp = os.path.join(self.out, name)
+        os.chmod(fp, 0o644)
+        lines = open(fp, encoding='utf-8').read().splitlines()
+        row = json.loads(lines[1])
+        row['check_job'] += 1
+        lines[1] = form.canon(row)
+        open(fp, 'w', encoding='utf-8').write('\n'.join(lines) + '\n')
+        self.assertEqual(self.verify(sha, path), (2, 'REFUSED: a record fails the v6 form on check_job_id'))
 
 
 class Roster(Case):

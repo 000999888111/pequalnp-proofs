@@ -1,18 +1,20 @@
 # RE-EMIT of the checker's v6 credit records for already-accepted proofs (og-checker design YES, og 6b1183e22246; founder
 # seat hub 6b1184c446 item 4). Started by hand (workflow_dispatch) from the default branch, for ONE chunk of the frozen
-# roster reemit/roster.jsonl committed at the dispatched commit (one canonical JSON row per pull request:
-# tools/reemit/v6form.py ROW_KEYS).
+# roster reemit/roster.jsonl committed at the dispatched commit (one canonical JSON row per pull request of exactly
+# pr, run, unit, kind, path and head: tools/reemit/v6form.py ROW_KEYS, founder seat ruling hub 6b1189d996).
 #
 # Inputs: roster_sha256, the sha256 of that roster file (the job refuses any other bytes); chunk_size and chunk_index,
 # the chunk being rows [index*size, index*size+size). Chunks of one size are disjoint by construction; the first-20
-# readback is chunk_size 20, chunk_index 0. size is at most 150: five API calls a row, inside the job token's hourly budget.
+# readback is chunk_size 20, chunk_index 0. size is at most 120: six API calls a row for a one-attempt run, inside the job
+# token's hourly budget.
 #
 # What runs: tools/reemit/reemit.py, which drives the landed producer tools/reemit/credit-record.py (byte-identical to
 # open-goat/pequalnp tools/credit-record.py; its git object is pinned below and is each record's `producer`) through the
-# landed batch tool's paced gate. Per row it reads the run attempt, its job list and the READ job's log through the API and
-# verifies the run (authoritative.yml, workflow_dispatch, default branch, the exact attempt, success), the check job and
-# read job ids, and the accepted head (the read receipt's head must equal the roster head), then builds the v6 record and
-# validates it against the hub's form. Every failure is one typed code in the row ledger.
+# landed batch tool's paced gate. Per row it DERIVES on the runner, through the API, what the roster does not carry: it
+# reads the run and every attempt's job list, and the read job log of each attempt with one successful check and read
+# job, and takes the one attempt whose receipt names this pr and head (its check and read job ids, its reader decision).
+# It then verifies that attempt (authoritative.yml, workflow_dispatch, default branch, success) and the accepted head,
+# builds the v6 record and validates it against the hub's form. Every failure is one typed code in the row ledger.
 #
 # What leaves: ONE artifact holding the typed v6 records, the hub-form manifest and the typed row ledger, checked by
 # tools/reemit/verify-artifact.py before upload. The log, the run JSON and the receipt line live in memory only: no raw
@@ -28,7 +30,7 @@ on:
         required: true
         type: string
       chunk_size:
-        description: Rows per chunk, 1 to 150 (the first-20 readback is 20)
+        description: Rows per chunk, 1 to 120 (the first-20 readback is 20)
         required: true
         type: string
       chunk_index:
@@ -66,7 +68,7 @@ jobs:
         run: |
           set +x -euo pipefail
           printf '%s' "$ROSTER_SHA256" | grep -Eqx '[0-9a-f]{64}' || { echo "REFUSED: roster_sha256 must be 64 hex"; exit 1; }
-          printf '%s' "$CHUNK_SIZE" | grep -Eqx '[1-9][0-9]{0,2}' && [ "$CHUNK_SIZE" -le 150 ] || { echo "REFUSED: chunk_size must be 1 to 150"; exit 1; }
+          printf '%s' "$CHUNK_SIZE" | grep -Eqx '[1-9][0-9]{0,2}' && [ "$CHUNK_SIZE" -le 120 ] || { echo "REFUSED: chunk_size must be 1 to 120"; exit 1; }
           printf '%s' "$CHUNK_INDEX" | grep -Eqx '0|[1-9][0-9]{0,4}' || { echo "REFUSED: chunk_index must be a number from 0"; exit 1; }
           [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ] || { echo "REFUSED: start this run from $DEFAULT_BRANCH"; exit 1; }
       - name: Check out the pinned re-emit tools and the frozen roster

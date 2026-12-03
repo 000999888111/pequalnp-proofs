@@ -1,14 +1,15 @@
 """tools/reemit/v6form.py: the roster row form and the v6 record form, shared by the hosted re-emit (reemit.py) and the
 verifier the drain runs on the downloaded artifact (verify-artifact.py). Standard library only, no host call.
 
-THE ROSTER ROW (reemit/roster.jsonl, one canonical JSON object per line, keys exactly ROW_KEYS):
-  pr, run, attempt, check_job, read_job  positive integers (the frozen PR, run, attempt and the two job ids)
-  unit                                   the unit's gap id, L-<kind>-<id>
-  kind, k                                "surplus" with k null and path the unit's L_ file (an ordinary second), or
-                                         "check" with k an integer and path the exact value file V_..__k<k>.lean
-  path                                   the judged file, exactly
-  head                                   the accepted head, 40 hex
-  reader                                 the reader decision of the read receipt, PLAIN or UNION
+THE ROSTER ROW (reemit/roster.jsonl, one canonical JSON object per line, keys exactly ROW_KEYS; founder seat ruling,
+hub 6b1189d996: the roster carries only what the Mac holds):
+  pr, run      positive integers (the frozen PR and its authoritative run)
+  unit         the unit's gap id, L-<kind>-<id>
+  kind, path   "surplus" with path the unit's L_ file (an ordinary second), or "check" with path the exact value file
+               V_..__k<k>.lean; k is DERIVED from the path (row_k), null for surplus
+  head         the accepted head, 40 hex
+The attempt, the check and read job ids and the reader decision are DERIVED on the runner (reemit.py derive) and handed
+to record_problems as `derived`.
 
 THE RECORD FORM is the hub's (hub/lib/pnp/credit_record.js RECORD_FORM, PAYLOAD_FORM and readerCleared, as cut in
 owe-by-digest: kind "surplus" with k null for an ordinary second), applied against the roster row, plus three things the
@@ -39,7 +40,7 @@ TOKEN_RE = re.compile(r'[a-z][a-z0-9_]{0,31}(:[a-z_]{1,32})?')  # a reader vocab
 CODE_RE = re.compile(r'[A-Z][A-Z0-9]{0,15}(\+[A-Z][A-Z0-9]{0,15}){0,7}')
 PRODUCER_KEY_RE = re.compile(r'(\.github/(workflows|scripts)|tools)/[a-z0-9_.-]{1,64}')
 
-ROW_KEYS = ('attempt', 'check_job', 'head', 'k', 'kind', 'path', 'pr', 'read_job', 'reader', 'run', 'unit')
+ROW_KEYS = ('head', 'kind', 'path', 'pr', 'run', 'unit')
 RECORD_KEYS = frozenset((
     'v', 'repo', 'pr', 'run_id', 'run_attempt', 'job_id', 'job_name', 'line_kind', 'workflow_path', 'event',
     'run_head_sha', 'workflow_blob', 'log_sha256', 'log_representation', 'payload_sha256', 'payload', 'head', 'path',
@@ -96,28 +97,27 @@ def row_problem(row):
     """The roster row against its form: the first field that is off, or None."""
     if not isinstance(row, dict) or tuple(sorted(row)) != ROW_KEYS:
         return 'keys'
-    for f in ('pr', 'run', 'attempt', 'check_job', 'read_job'):
+    for f in ('pr', 'run'):
         if not is_int(row[f], 1):
             return f
     if not (is_str(row['unit'], GAP_RE) and len(row['unit']) <= 64):
         return 'unit'
     if not is_str(row['head'], H40):
         return 'head'
-    if row['reader'] not in READERS:
-        return 'reader'
     if row['kind'] == 'surplus':
-        if row['k'] is not None:
-            return 'k'
         if not is_str(row['path'], L_FILE_RE):
             return 'path'
     elif row['kind'] == 'check':
-        if not is_int(row['k'], 0):
-            return 'k'
-        if value_k(row['path']) != row['k']:
+        if value_k(row['path']) is None:
             return 'path'
     else:
         return 'kind'
     return None
+
+
+def row_k(row):
+    """k of a well-formed row: null for an ordinary second (surplus), the value file's own k otherwise."""
+    return None if row['kind'] == 'surplus' else value_k(row['path'])
 
 
 def payload_problem(p):
@@ -194,9 +194,10 @@ def reader_cleared(rd):
     return False
 
 
-def record_problems(r, row, name, producer):
-    """The record against the hub's v6 form and the roster row. Returns the failing field names (empty: it passes).
-    `name` is the record's file name (its key), `producer` the pinned producer object."""
+def record_problems(r, row, derived, name, producer):
+    """The record against the hub's v6 form, the roster row and what the runner derived (`derived`: attempt, check_job,
+    read_job). Returns the failing field names (empty: it passes). `name` is the record's file name (its key),
+    `producer` the pinned producer object. The reader decision is the receipt's own: it must be cleared."""
     if not isinstance(r, dict):
         return ['record']
     if set(r) != RECORD_KEYS:
@@ -204,15 +205,15 @@ def record_problems(r, row, name, producer):
     surplus = row['kind'] == 'surplus'
     m = NAME_RE.fullmatch(name or '')
     key_job = (m.group(5) if m and m.group(1) == REPO.replace('/', '_') and m.group(2) == str(row['pr'])
-               and m.group(3) == str(row['run']) and m.group(4) == str(row['attempt']) else None)
+               and m.group(3) == str(row['run']) and m.group(4) == str(derived['attempt']) else None)
     rd = r['reader']
     form = (
         ('v', r['v'] == FORM_V and not isinstance(r['v'], bool)),
         ('repo', r['repo'] == REPO),
         ('pr', is_int(r['pr']) and r['pr'] == row['pr']),
         ('run_id', is_int(r['run_id']) and r['run_id'] == row['run']),
-        ('run_attempt', is_int(r['run_attempt']) and r['run_attempt'] == row['attempt']),
-        ('job_id', is_int(r['job_id']) and str(r['job_id']) == key_job and r['job_id'] == row['read_job']),
+        ('run_attempt', is_int(r['run_attempt']) and r['run_attempt'] == derived['attempt']),
+        ('job_id', is_int(r['job_id']) and str(r['job_id']) == key_job and r['job_id'] == derived['read_job']),
         ('job_name', r['job_name'] == 'read'),
         ('line_kind', r['line_kind'] in GRANTED_LINE_KINDS),
         ('payload_sha256', is_str(r['payload_sha256'], H64)),
@@ -227,14 +228,14 @@ def record_problems(r, row, name, producer):
         ('statement_sha256', is_str(r['statement_sha256'], H64)),
         ('gap', r['gap'] == row['unit']),
         ('kind', r['kind'] == ('surplus' if surplus else 'check')),
-        ('k', r['k'] is None if surplus else (is_int(r['k']) and r['k'] == row['k'])),
+        ('k', r['k'] is None if surplus else (is_int(r['k']) and r['k'] == row_k(row))),
         ('workflow_path', r['workflow_path'] == WORKFLOW),
         ('event', r['event'] == 'workflow_dispatch'),
         ('run_head_sha', is_str(r['run_head_sha'], H40)),
         ('workflow_blob', is_str(r['workflow_blob'], H40)),
         ('verdict', r['verdict'] == 'ACCEPTED'),
-        ('reader', reader_cleared(rd) and rd.get('decision') == row['reader']),
-        ('check_job_id', is_int(r['check_job_id']) and r['check_job_id'] == row['check_job']),
+        ('reader', reader_cleared(rd) and rd.get('decision') in READERS),
+        ('check_job_id', is_int(r['check_job_id']) and r['check_job_id'] == derived['check_job']),
         ('read_job_id', is_int(r['read_job_id']) and r['read_job_id'] == r['job_id']),
         ('run_started_at', iso(r['run_started_at'])),
         ('check_completed_at', iso(r['check_completed_at']) and iso(r['run_started_at'])

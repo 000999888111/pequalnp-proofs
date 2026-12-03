@@ -12,10 +12,12 @@ REFUSES (exit 2, one line, our own words only) unless:
      {count, form, format, packet_sha256} with packet_sha256 the roster digest, every line canonical
      {bytes_b64, name, sha256} whose bytes hash to its digest, no name or digest twice;
   3. every record is canonical JSON of exactly the producer's field set, passes the v6 form against its row (the
-     roster's when --roster is given, else the row its own facts state, whose kind, k and path must still agree), and
+     roster's when --roster is given, else the row its own facts state, whose kind and path must still agree; k is
+     derived from the path), the attempt and job ids its ledger line states, and
      names the pinned producer; records/ holds exactly the manifest's records, byte for byte;
   4. the ledger is canonical, its header names this roster, chunk, producer and manifest, it has one line per row of
-     the chunk in order, each 'ok' line naming the manifest's next record and each 'error' line one typed code.
+     the chunk in order, each 'ok' line naming the manifest's next record and the attempt and job ids the run
+     derived, each 'error' line one typed code.
 Prints 'VERIFIED <ok> records, <errors> typed errors; manifest <name> <sha256>' (exit 0).
 """
 import base64, hashlib, importlib.util, json, os, re, stat, sys
@@ -69,10 +71,8 @@ def jsonl(data, what):
 
 def self_row(r):
     """The row a record's own facts state (no roster given): kind, k and path must still agree by the row form."""
-    row = {'pr': r.get('pr'), 'run': r.get('run_id'), 'attempt': r.get('run_attempt'), 'check_job': r.get('check_job_id'),
-           'read_job': r.get('read_job_id'), 'unit': r.get('gap'), 'kind': r.get('kind'), 'k': r.get('k'),
-           'path': r.get('path'), 'head': r.get('head'),
-           'reader': r.get('reader', {}).get('decision') if isinstance(r.get('reader'), dict) else None}
+    row = {'pr': r.get('pr'), 'run': r.get('run_id'), 'unit': r.get('gap'), 'kind': r.get('kind'), 'path': r.get('path'),
+           'head': r.get('head')}
     need(form.row_problem(row) is None, 'a record states a kind, k and path that are not one row form')
     return row
 
@@ -142,14 +142,16 @@ def verify(folder, roster_sha, producer, roster=None):
     order = []
     for j, ln in enumerate(lines):
         ident_ok = (form.is_int(ln.get('i')) and ln['i'] == h['first'] + j and all(form.is_int(ln.get(f), 1)
-                                                                                    for f in ('pr', 'run', 'attempt')))
+                                                                                    for f in ('pr', 'run')))
         need(ident_ok, 'a ledger line is out of order or not the form')
         if rows is not None:
-            need((ln['pr'], ln['run'], ln['attempt']) == (rows[j]['pr'], rows[j]['run'], rows[j]['attempt']),
+            need((ln['pr'], ln['run']) == (rows[j]['pr'], rows[j]['run']),
                  'a ledger line is not its roster row')
         if ln.get('status') == 'ok':
-            need(set(ln) == {'i', 'pr', 'run', 'attempt', 'status', 'name', 'sha256'} and ln['name'] in by_name
-                 and by_name[ln['name']][0] == ln['sha256'], 'an ok ledger line does not name its manifest record')
+            need(set(ln) == {'i', 'pr', 'run', 'status', 'attempt', 'check_job', 'read_job', 'name', 'sha256'}
+                 and all(form.is_int(ln[f], 1) for f in ('attempt', 'check_job', 'read_job'))
+                 and ln['name'] in by_name and by_name[ln['name']][0] == ln['sha256'],
+                 'an ok ledger line does not name its manifest record')
             order.append(ln['name'])
             # 3. THE RECORD, against its row.
             b = by_name[ln['name']][1]
@@ -161,12 +163,12 @@ def verify(folder, roster_sha, producer, roster=None):
             need(isinstance(r, dict) and (form.canon(r) + '\n').encode('utf-8') == b, 'a record is not canonical JSON')
             need(set(r) == form.RECORD_KEYS, 'a record does not carry exactly the form fields')
             row = rows[j] if rows is not None else self_row(r)
-            need((r['pr'], r['run_id'], r['run_attempt']) == (ln['pr'], ln['run'], ln['attempt']),
-                 'a record is not its ledger row')
-            bad = form.record_problems(r, row, ln['name'], producer)
+            need((r['pr'], r['run_id']) == (ln['pr'], ln['run']), 'a record is not its ledger row')
+            derived = {f: ln[f] for f in ('attempt', 'check_job', 'read_job')}
+            bad = form.record_problems(r, row, derived, ln['name'], producer)
             need(not bad, 'a record fails the v6 form on ' + (bad[0] if bad and re.fullmatch(r'[a-z0-9_.]+', bad[0]) else 'a field'))
         else:
-            need(ln.get('status') == 'error' and set(ln) == {'i', 'pr', 'run', 'attempt', 'status', 'code'}
+            need(ln.get('status') == 'error' and set(ln) == {'i', 'pr', 'run', 'status', 'code'}
                  and isinstance(ln['code'], str) and CODE_RE.fullmatch(ln['code']), 'an error ledger line has no typed code')
     need(order == [n for n, _, _ in entries], 'the ledger and the manifest disagree on the records or their order')
     return 'VERIFIED %d records, %d typed errors; manifest %s %s' % (len(entries), h['errors'], mname, msha)
