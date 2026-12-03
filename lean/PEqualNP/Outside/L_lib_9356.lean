@@ -1,0 +1,5 @@
+import PEqualNP.Defs
+
+theorem PEqualNP.Outside.L_lib_9356 :
+    let edges : List (Nat × Nat) := [(0,1),(0,2),(0,3),(0,4),(0,5),(3,4),(3,5),(4,5)]; let vertices := List.range 6; let adjacent := fun (u v : Nat) => edges.contains (min u v, max u v); let reach := fun (removed : List Nat) (start : Nat) => let allowed := vertices.filter (fun v => !(removed.contains v)); vertices.foldl (fun (found : List Nat) _ => allowed.filter (fun v => found.contains v || found.any (adjacent v))) [start]; reach [] 0 = [0,1,2,3,4,5] ∧ reach [0] 1 = [1] ∧ reach [0] 2 = [2] ∧ reach [0] 3 = [3,4,5] := by
+  decide +kernel
