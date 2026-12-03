@@ -6,7 +6,7 @@ The host is a dict of fixture answers built from the two real v6 records in tool
 fixtures) plus synthetic surplus cases. Every log and host answer carries MARKER outside the receipt line; no output
 file, no ledger and no printed line may ever contain it.
 """
-import copy, hashlib, importlib.util, io, json, os, shutil, sys, tempfile, unittest
+import copy, hashlib, importlib.util, io, json, os, shutil, subprocess, sys, tempfile, textwrap, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -845,6 +845,152 @@ class Pilot(Case):
                 reemit.load_roster(path, sha, 20)
             self.assertEqual(str(e.exception), want)
 
+
+
+def synthetic_rows(n):
+    """n roster rows of the six-key form, each its own pr and run (not served: each parks as a host error)."""
+    base = row_of(fixture(0))
+    return [dict(base, pr=100000 + k, run=48000000000 + k) for k in range(n)]
+
+
+class Chunks(Case):
+    """The full-roster dispatch runs ONE chunk: rows [i * size, i * size + size), named by roster and chunk."""
+
+    def test_each_chunk_is_exactly_its_slice_and_names_itself(self):
+        rows = synthetic_rows(7)
+        for index in (0, 1, 2):
+            out = os.path.join(self.tmp, 'out%d' % index)
+            os.mkdir(out)
+            rc, said, path, sha = self.run_chunk(Host(), rows, size=3, index=index, out=out)
+            self.assertEqual(rc, 0, said)
+            head, lines = self.ledger(out)
+            want = rows[index * 3:index * 3 + 3]
+            self.assertEqual([(ln['i'], ln['pr'], ln['run']) for ln in lines],
+                             [(index * 3 + k, r['pr'], r['run']) for k, r in enumerate(want)])
+            self.assertEqual((head['first'], head['count'], head['chunk_index'], head['chunk_size']),
+                             (index * 3, len(want), index, 3))
+            self.assertEqual([n for n in os.listdir(out) if n.startswith('REEMIT-ROWS.')],
+                             ['REEMIT-ROWS.%s.3.%d.jsonl' % (sha[:12], index)])
+            self.assertEqual(self.verify(sha, path, out=out)[0], 0)
+
+    def test_chunk_index_out_of_range_or_not_a_number_refused(self):
+        rows = synthetic_rows(7)
+        self.assertEqual(self.run_chunk(Host(), rows, size=3, index=3)[:2], (2, ['REFUSED: CHUNK_OUT_OF_RANGE']))
+        path, sha = self.roster(rows)
+        for bad in ('-1', 'x', '1.5', '01', '1e2', ''):
+            said = []
+            rc = reemit.main(['reemit.py', '--roster', path, '--roster-sha256', sha, '--rows', '7', '--chunk-size', '3',
+                              '--chunk-index', bad, '--producer', PRODUCER, '--out', self.out, '--stage', self.stage],
+                             out=said.append, gate=reemit.RunGate(call=Host().call))
+            self.assertEqual((rc, said), (2, ['REFUSED: CHUNK_FORM']), bad)
+        self.assertEqual(os.listdir(self.out), [])
+
+    def test_api_calls_per_row(self):
+        """THE RATE CEILING, counted on the code path with the real API's shape (the run's repository object carries no
+        default_branch): 5 API calls a row (run, attempt, jobs, the log's API hop, run again) plus 2 per distinct run
+        head (workflow file, compare) plus 1 per chunk (repository); the blob hop is 1 more host call a row, not an
+        API call."""
+        recs = [fixture(0), fixture(1), surplus_record()]
+        host = Host()
+        for r in recs:
+            host.add(r)
+        for k, v in host.served.items():
+            if isinstance(v, dict) and isinstance(v.get('repository'), dict):
+                v['repository'].pop('default_branch', None)
+        host.served['repos/' + REPO] = {'full_name': REPO, 'default_branch': 'main'}
+        rc, said, path, sha = self.run_chunk(host, [row_of(r) for r in recs])
+        self.assertEqual(self.codes(), ['ok', 'ok', 'ok'], said)
+        n, heads = len(recs), len({r['run_head_sha'] for r in recs})
+        self.assertEqual((n, heads), (3, 2))
+        self.assertEqual(len(host.calls), 5 * n + 2 * heads + 1)
+        self.assertEqual(len(host.blob_calls), n)
+        self.assertEqual(self.ledger()[0]['host_calls'], 6 * n + 2 * heads + 1)
+        per_row = [p for p in host.calls if p != 'repos/' + REPO and '/compare/' not in p and '/contents/' not in p]
+        self.assertEqual(len(per_row), 5 * n)
+        self.assertEqual(self.verify(sha, path)[0], 0)
+
+
+class RosterWorkflow(Case):
+    """The full-roster dispatch workflow: one typed input refused in the first step, the pins, the budget."""
+    ROOT = os.path.dirname(os.path.dirname(HERE))
+    WORKFLOW = os.path.join(ROOT, '.github', 'workflows', 'reemit-v6-roster.yml')
+    PILOT = os.path.join(ROOT, '.github', 'workflows', 'reemit-v6.yml')
+    ROSTER = os.path.join(ROOT, 'reemit', 'roster.jsonl')
+
+    def text(self):
+        return open(self.WORKFLOW, encoding='utf-8').read()
+
+    def pin(self, name, path=None):
+        for ln in open(path or self.WORKFLOW, encoding='utf-8'):
+            if ln.strip().startswith(name + ':'):
+                return ln.split(':', 1)[1].strip().strip("'")
+        return None
+
+    def first_step(self):
+        lines = self.text().split('\n')
+        at = next(i for i, ln in enumerate(lines) if ln.strip().startswith('- name: ')) + 1
+        run = next(i for i in range(at, len(lines)) if lines[i].strip() == 'run: |')
+        indent = len(lines[run]) - len(lines[run].lstrip())
+        body = []
+        for ln in lines[run + 1:]:
+            if ln.strip() and len(ln) - len(ln.lstrip()) <= indent:
+                break
+            body.append(ln)
+        return textwrap.dedent('\n'.join(body))
+
+    def step(self, index, rows='2688', size='60', sha='a' * 64):
+        outf = os.path.join(self.tmp, 'gh_output')
+        open(outf, 'w').close()
+        env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'GITHUB_REF': 'refs/heads/main', 'DEFAULT_BRANCH': 'main',
+               'ROSTER_SHA256': sha, 'ROSTER_ROWS': rows, 'CHUNK_SIZE': size, 'CHUNK_INDEX': index, 'GITHUB_OUTPUT': outf}
+        p = subprocess.run(['bash', '-c', self.first_step()], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=30)
+        return p.returncode, p.stdout.decode(), open(outf).read()
+
+    def test_first_step_takes_only_a_chunk_of_the_roster(self):
+        self.assertTrue(self.text().split('steps:')[1].lstrip().startswith(
+            '- name: Refuse a run from another branch, and any chunk index outside the roster'))
+        for index in ('0', '44'):
+            rc, out, got = self.step(index)
+            self.assertEqual((rc, got), (0, 'index=%s\nroster12=%s\n' % (index, 'a' * 12)), index)
+        for index in ('45', '100', '-1', '1.5', '01', '1e2', 'abc', '', ' 1', '1 ', '3;true', '0x1'):
+            rc, out, got = self.step(index)
+            self.assertEqual((rc, got), (1, ''), repr(index))
+            self.assertIn(out, ('REFUSED: chunk_index is not a whole number\n', 'REFUSED: chunk_index is outside the roster\n'),
+                          repr(index))      # our words only: the input is never echoed
+
+    def test_placeholder_pin_refuses_every_chunk(self):
+        sha, rows = self.pin('ROSTER_SHA256'), self.pin('ROSTER_ROWS')
+        if sha == '0' * 64:
+            self.assertEqual(rows, '0')
+            self.assertFalse(os.path.exists(self.ROSTER))
+            rc, out, got = self.step('0', rows=rows, sha=sha)
+            self.assertEqual((rc, out.strip(), got), (1, 'REFUSED: the roster pin is not set', ''))
+        else:      # the roster commit: the pin is the file's digest and its row count
+            raw = open(self.ROSTER, 'rb').read()
+            self.assertEqual(sha, hashlib.sha256(raw).hexdigest())
+            self.assertEqual(len(reemit.load_roster(self.ROSTER, sha, int(rows))), int(rows))
+
+    def test_pins_budget_and_one_at_a_time(self):
+        size = int(self.pin('CHUNK_SIZE'))
+        self.assertTrue(1 <= size <= reemit.MAX_CHUNK)
+        budget = int(self.pin('CHUNK_API_BUDGET'))
+        self.assertEqual(budget, 7 * size + 1)
+        self.assertLess(budget, 800)
+        self.assertLessEqual(2 * budget, 850)      # two chunks an hour at their worst, with room for the repository
+        self.assertEqual(self.pin('PRODUCER_BLOB'), PRODUCER)
+        self.assertEqual(self.pin('PRODUCER_BLOB'), self.pin('PRODUCER_BLOB', self.PILOT))
+        self.assertEqual(self.pin('BATCH_BLOB'), self.pin('BATCH_BLOB', self.PILOT))
+        text = self.text()
+        self.assertIn('\non:\n  workflow_dispatch:\n    inputs:\n      chunk_index:\n', text)
+        inputs = text.split('    inputs:\n')[1].split('\npermissions:')[0]
+        self.assertEqual([ln.strip() for ln in inputs.split('\n') if ln.startswith('      ') and not ln.startswith('       ')],
+                         ['chunk_index:'])
+        self.assertIn('\nconcurrency:\n  group: reemit-v6\n  cancel-in-progress: false\n', text)
+        self.assertEqual(text.count('${{ inputs.chunk_index }}'), 1)      # read once, into the first step's env
+        self.assertIn('REEMIT-ROWS.${ROSTER_SHA256:0:12}.$CHUNK_SIZE.$CHUNK_INDEX.jsonl', text)
+        self.assertIn('name: reemit-v6-roster-${{ steps.chunk.outputs.roster12 }}-c${{ steps.chunk.outputs.index }}-'
+                      '${{ github.run_id }}-${{ github.run_attempt }}', text)
 
 if __name__ == '__main__':
     stream = io.StringIO()

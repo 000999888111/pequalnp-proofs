@@ -1,0 +1,133 @@
+# THE FULL-ROSTER RE-EMIT: the checker's v6 credit records for the frozen roster reemit/roster.jsonl, ONE chunk of
+# CHUNK_SIZE rows per dispatch, by the same tools and the same per-row gate as the bounded pilot (reemit-v6.yml, whose
+# 20 rows verified on run 47151222688). The roster's sha256 and row count are pinned below; the job refuses any other.
+#
+# One input, chunk_index: a whole number in [0, ceil(ROSTER_ROWS / CHUNK_SIZE)), refused in the first step otherwise.
+# The chunk is roster rows [chunk_index * CHUNK_SIZE, chunk_index * CHUNK_SIZE + CHUNK_SIZE).
+#
+# Per row, BEFORE the producer runs, tools/reemit/reemit.py checks on the runner through the API, from metadata only:
+#   a. the run is authoritative.yml, workflow_dispatch, this repository; its CURRENT attempt on the default branch,
+#      completed with success;
+#   b. authoritative.yml at the run's head is one of exactly four objects (5d381e34, 8beb57a9, d16d88e7, 55be704a);
+#   c. every job of that attempt ran on the authoritative hosted group (group 0 "GitHub Actions", ubuntu-24.04, a
+#      "GitHub Actions <n>" runner, no shadow marker);
+# then reads that attempt's one read log (two explicit hops, the token never sent to the blob host): its one receipt
+# must name the row's pr and head, and the run is read again and must still be at that attempt.
+#
+# THE RATE CEILING. The job's token has 1,000 REST requests per hour for this repository (shared with every other
+# workflow of it). A row costs 5 API calls (the run, the attempt, its jobs, the log's API hop, the run again; the blob
+# hop is not an API call), plus 2 per distinct run head in the chunk (the workflow file and the compare, each read once
+# per chunk) and 1 per chunk (the repository). So a chunk needs at most 7 * CHUNK_SIZE + 1 = CHUNK_API_BUDGET calls,
+# and the job refuses to start with fewer left this hour (the rate_limit read itself is not counted). A 403 or 429
+# mid-chunk stops it: every later row is HOST_STOPPED in the ledger, and the chunk is dispatched again later.
+# Dispatch one chunk at a time and wait for it: a run queued behind a running one replaces any run already pending.
+#
+# What leaves: ONE artifact, named by the roster, the chunk and this run, holding the typed v6 records, the hub-form
+# manifest and the typed row ledger, checked by tools/reemit/verify-artifact.py against the pinned roster and THIS run,
+# and by name against THIS chunk, before upload. The log, the run JSON and the receipt line live in memory only. Nothing
+# of a contributor is checked out (sparse: /tools/reemit/ and /reemit/ only) and nothing of one runs.
+name: reemit-v6-roster
+
+on:
+  workflow_dispatch:
+    inputs:
+      chunk_index:
+        description: 'The chunk to re-emit: a whole number, 0 to ceil(ROSTER_ROWS / CHUNK_SIZE) - 1'
+        required: true
+        type: number
+
+# Least privilege: read this repository's code and its own Actions runs and logs. No secret is used.
+permissions:
+  actions: read
+  contents: read
+
+# One at a time, together with the pilot: both spend the same hourly token budget.
+concurrency:
+  group: reemit-v6
+  cancel-in-progress: false
+
+jobs:
+  reemit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      # THE ROSTER: reemit/roster.jsonl, the 2,688 rows the drain reader froze (handoff 20261203T1527Z), pinned by digest and count.
+      ROSTER_SHA256: 'ed8a95bfa915589595b6d0e56952e966ce887d7cf0e2e0ff41b3b22ae76a2ae5'
+      ROSTER_ROWS: '2688'
+      # 60 rows: two chunks fit one hour's 1,000 calls at their worst (2 x 421 = 842), leaving room for this
+      # repository's other workflows, so 120 rows an hour at the ceiling.
+      CHUNK_SIZE: '60'
+      # 7 * CHUNK_SIZE + 1: the most REST calls one chunk can make (see THE RATE CEILING above).
+      CHUNK_API_BUDGET: '421'
+      # THE PRODUCER and THE BATCH TOOL: the same pinned objects as the pilot (reemit-v6.yml).
+      PRODUCER_BLOB: 0543fde9e8e80693f0b8295726c6f3cf36936c03
+      BATCH_BLOB: d1cce76c1bc6c96ad3474936a0a9e5171954ffbe
+    steps:
+      - name: Refuse a run from another branch, and any chunk index outside the roster
+        id: chunk
+        env:
+          CHUNK_INDEX: ${{ inputs.chunk_index }}
+        run: |
+          set +x -euo pipefail
+          [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ] || { echo "REFUSED: start this run from $DEFAULT_BRANCH"; exit 1; }
+          [[ "$ROSTER_SHA256" =~ ^[0-9a-f]{64}$ && "$ROSTER_ROWS" =~ ^[1-9][0-9]{0,5}$ && "$CHUNK_SIZE" =~ ^[1-9][0-9]{0,2}$ ]] \
+            || { echo "REFUSED: the roster pin is not set"; exit 1; }
+          [[ "$CHUNK_INDEX" =~ ^(0|[1-9][0-9]{0,4})$ ]] || { echo "REFUSED: chunk_index is not a whole number"; exit 1; }
+          [ "$CHUNK_INDEX" -lt $(( (ROSTER_ROWS + CHUNK_SIZE - 1) / CHUNK_SIZE )) ] \
+            || { echo "REFUSED: chunk_index is outside the roster"; exit 1; }
+          echo "index=$CHUNK_INDEX" >> "$GITHUB_OUTPUT"
+          echo "roster12=${ROSTER_SHA256:0:12}" >> "$GITHUB_OUTPUT"
+      - name: Check out the pinned re-emit tools and the roster
+        run: |
+          set +x -euo pipefail
+          git init -q "$RUNNER_TEMP/base"
+          git -C "$RUNNER_TEMP/base" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -C "$RUNNER_TEMP/base" config remote.origin.promisor true
+          git -C "$RUNNER_TEMP/base" sparse-checkout set --no-cone '/tools/reemit/' '/reemit/'
+          git -C "$RUNNER_TEMP/base" fetch -q --no-tags --filter=blob:none --depth 1 origin "$GITHUB_SHA"
+          git -C "$RUNNER_TEMP/base" checkout -q --detach FETCH_HEAD
+          [ "$(git -C "$RUNNER_TEMP/base" rev-parse HEAD)" = "$GITHUB_SHA" ] || { echo "REFUSED: the checkout is not the dispatched commit"; exit 1; }
+          [ "$(git -C "$RUNNER_TEMP/base" hash-object tools/reemit/credit-record.py)" = "$PRODUCER_BLOB" ] || { echo "REFUSED: the producer is not the pinned object"; exit 1; }
+          [ "$(git -C "$RUNNER_TEMP/base" hash-object tools/reemit/credit-record-batch.py)" = "$BATCH_BLOB" ] || { echo "REFUSED: the batch tool is not the pinned object"; exit 1; }
+          [ "$(sha256sum "$RUNNER_TEMP/base/reemit/roster.jsonl" | cut -d' ' -f1)" = "$ROSTER_SHA256" ] || { echo "REFUSED: the roster is not the pinned roster"; exit 1; }
+      - name: Refuse to start without the chunk's call budget left this hour
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +x -euo pipefail
+          left="$(gh api rate_limit --jq '.resources.core.remaining' 2>/dev/null || true)"
+          [[ "$left" =~ ^[0-9]+$ ]] || { echo "REFUSED: the rate limit could not be read"; exit 1; }
+          [ "$left" -ge "$CHUNK_API_BUDGET" ] || { echo "REFUSED: $left REST calls left this hour, a chunk needs up to $CHUNK_API_BUDGET"; exit 1; }
+      - name: Re-emit the chunk
+        env:
+          # The job's own short-lived token: actions read and contents read on this repository only.
+          GH_TOKEN: ${{ github.token }}
+          CHUNK_INDEX: ${{ steps.chunk.outputs.index }}
+        run: |
+          set +x -euo pipefail
+          mkdir "$RUNNER_TEMP/out" "$RUNNER_TEMP/stage"
+          # reemit.py prints ONE line of counts and typed codes; it never prints a host answer.
+          python3 -I -B -S "$RUNNER_TEMP/base/tools/reemit/reemit.py" --roster "$RUNNER_TEMP/base/reemit/roster.jsonl" \
+            --roster-sha256 "$ROSTER_SHA256" --rows "$ROSTER_ROWS" --chunk-size "$CHUNK_SIZE" --chunk-index "$CHUNK_INDEX" \
+            --producer "$PRODUCER_BLOB" --out "$RUNNER_TEMP/out" --stage "$RUNNER_TEMP/stage" | tee -a "$GITHUB_STEP_SUMMARY"
+          rmdir "$RUNNER_TEMP/stage"
+      - name: Verify the artifact against the pinned roster, this run and this chunk, as the drain will
+        env:
+          CHUNK_INDEX: ${{ steps.chunk.outputs.index }}
+        run: |
+          set +x -euo pipefail
+          [ -f "$RUNNER_TEMP/out/REEMIT-ROWS.${ROSTER_SHA256:0:12}.$CHUNK_SIZE.$CHUNK_INDEX.jsonl" ] \
+            || { echo "REFUSED: the ledger is not of this chunk"; exit 1; }
+          python3 -I -B -S "$RUNNER_TEMP/base/tools/reemit/verify-artifact.py" --dir "$RUNNER_TEMP/out" \
+            --roster "$RUNNER_TEMP/base/reemit/roster.jsonl" --roster-sha256 "$ROSTER_SHA256" \
+            --producer "$PRODUCER_BLOB" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            | tee -a "$GITHUB_STEP_SUMMARY" | grep -q '^VERIFIED '
+      - name: Upload the records, the manifest and the row ledger
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: reemit-v6-roster-${{ steps.chunk.outputs.roster12 }}-c${{ steps.chunk.outputs.index }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          include-hidden-files: false
+          retention-days: 14
