@@ -1,0 +1,5 @@
+import PEqualNP.Defs
+
+theorem PEqualNP.Outside.L_lib_16185 :
+    let edges : List (Nat × Nat) := [(0,3),(0,7),(0,8),(0,9),(0,11),(1,2),(1,8),(2,7),(2,13),(3,9),(4,5),(4,9),(4,10),(5,6),(5,8),(5,13),(6,11),(7,12),(8,9),(9,12)]; let x : List Int := [-1,3,1,0,0,-3,-2,-3,1,-3,1,0,0,1]; let val := fun (i : Nat) => x.getD i 0; let a := edges.foldl (fun (s : Int) e => s + 2 * val e.1 * val e.2) 0; let d := edges.foldl (fun (s : Int) e => s + val e.1 ^ 2 + val e.2 ^ 2) 0; let q := x.foldl (fun (s : Int) y => s + y ^ 2) 0; let bh := fun (r : Int) => (r ^ 2 - 1) * q + d - r * a; let left : List Nat := [1,4,7,9,10,11,12]; let right : List Nat := [1,2,4,5,6,9,11]; let sizeOK := fun (s : List Nat) => s.length = 7 ∧ s.Nodup ∧ s.all (fun v => v < 14) = true; let boundary := fun (s : List Nat) => (edges.filter (fun e => s.contains e.1 != s.contains e.2)).length; bh 2 = (260 : Int) ∧ bh 3 = (473 : Int) ∧ bh 2 < bh 3 ∧ sizeOK left ∧ sizeOK right ∧ boundary left = 10 ∧ boundary right = 11 ∧ boundary left < boundary right := by
+  decide +kernel
