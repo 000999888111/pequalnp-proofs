@@ -1,0 +1,7 @@
+import PEqualNP.Defs
+
+set_option synthInstance.maxSize 4096 in
+set_option synthInstance.maxHeartbeats 400000 in
+theorem PEqualNP.Outside.L_lib_15117 :
+  let edges : List (Nat × Nat) := [(0,2),(0,4),(0,7),(0,9),(0,12),(0,13),(1,3),(1,4),(1,7),(1,13),(2,6),(2,7),(2,9),(2,14),(3,4),(3,6),(3,7),(3,9),(3,14),(4,8),(4,10),(4,12),(4,13),(5,9),(6,8),(6,10),(6,11),(6,13),(7,10),(7,11),(7,12),(7,13),(9,10),(9,11),(9,13),(10,14),(11,14),(12,14),(13,14)]; let x : List Int := [0,0,-1,-1,1,0,1,1,0,1,-1,-1,-1,-1,1]; let val := fun (i : Nat) => x.getD i 0; let a := edges.foldl (fun (s : Int) e => s + 2 * val e.1 * val e.2) 0; let d := edges.foldl (fun (s : Int) e => s + val e.1 ^ 2 + val e.2 ^ 2) 0; let q := x.foldl (fun (s : Int) y => s + y ^ 2) 0; let bh := fun (r : Int) => (r ^ 2 - 1) * q + d - r * a; let parts : List Nat := [2,2,1,1,0,2,0,0,2,0,1,1,1,1,0]; let vertices := List.range 15; let side := fun (i : Nat) => parts.getD i 3; let sizes := (List.range 3).map (fun c => (vertices.filter (fun v => side v == c)).length); let witness := vertices.map (fun v => if side v == 0 then (1 : Int) else if side v == 1 then -1 else 0); let imbalance := fun (mask : Nat) => let k := (vertices.filter (fun v => mask.testBit (side v))).length; if 2 * k ≤ 15 then 15 - 2 * k else 2 * k - 15; parts.length = 15 ∧ parts.all (fun c => c < 3) = true ∧ sizes = [5,6,4] ∧ sizes.all (fun m => 0 < m) = true ∧ edges.all (fun e => side e.1 != side e.2) = true ∧ x = witness ∧ bh (-2) = (-6 : Int) ∧ bh (-2) < 0 ∧ ((List.range 8).map imbalance).foldl min 15 = 3 := by
+  decide +kernel
