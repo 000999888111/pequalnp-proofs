@@ -196,6 +196,7 @@ size_ok() {
 # The python both `next` and `value` run first: the statement guard, the import rule and the value-step rule.
 guard_py() { cat <<'PY'
 import json, os, re, sys, unicodedata
+from textwrap import indent
 sys.stdout.reconfigure(encoding="utf-8"); sys.stderr.reconfigure(encoding="utf-8")  # not the machine's code page
 # Everything the desk returns is DATA: printed with control characters removed, never run.
 def clean(x):
@@ -232,6 +233,10 @@ def imports_why(im):
     if not isinstance(im, list) or not all(isinstance(m, str) and re.fullmatch(r"(PEqualNP|Mathlib)(\.[A-Za-z0-9_]+)*", m) for m in im):
         return "an import is not a PEqualNP or Mathlib module"
     return None
+def skeleton(module, imports, statement):
+    if "\n" in statement:
+        statement = "\n" + indent(statement, "  ") + "\n  "
+    return "import Mathlib\n" + "".join("import %s\n" % m for m in imports) + "\ntheorem %s : (%s) := by\n  sorry\n" % (module, statement)
 # A VALUE STEP (the public guard's valueGap, .github/scripts/outside-guard.mjs; keep the two in step): the template holds
 # @@VALUE@@ exactly value_holes times, each a whole term, and no other doubled at-sign; the statement is the template with
 # EVERY token replaced by the same k, and it passes the statement guard.
@@ -308,7 +313,7 @@ full = os.path.join(root, path)
 if not os.path.exists(full):
     os.makedirs(os.path.dirname(full), exist_ok=True)
     with open(full, "w", encoding="utf-8", newline="\n") as f:
-        f.write("import Mathlib\n" + "".join("import %s\n" % m for m in imports) + "\ntheorem %s : (%s) := by\n  sorry\n" % (module, g["statement"]))
+        f.write(skeleton(module, imports, g["statement"]))
 print("UNIT      ", gid, "-", clean(g.get("title", "")))
 if d.get("task") == "explore" and isinstance(d.get("direction"), dict):
     print("EXPLORE   ", clean(d["direction"].get("name", "")), "|", clean(d["direction"].get("plain", "")))
@@ -337,7 +342,7 @@ if os.path.exists(full): print("FILE      ", path, "exists already; left as it i
 else:
     os.makedirs(os.path.dirname(full), exist_ok=True)
     with open(full, "w", encoding="utf-8", newline="\n") as f:
-        f.write("import Mathlib\n" + "".join("import %s\n" % m for m in g.get("imports") or []) + "\ntheorem %s : (%s) := by\n  sorry\n" % (module, k.join(g["template"].split(TOKEN))))
+        f.write(skeleton(module, g.get("imports") or [], k.join(g["template"].split(TOKEN))))
     print("FILE      ", path, "(skeleton written for k = %s; replace `sorry`, change nothing in the statement)" % k)
 g["file"], g["module"], g["value"] = path, module, int(k)
 json.dump(d, open(sf, "w", encoding="utf-8"), indent=1)
