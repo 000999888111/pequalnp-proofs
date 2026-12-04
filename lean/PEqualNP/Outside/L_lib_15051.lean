@@ -1,0 +1,5 @@
+import PEqualNP.Defs
+
+theorem PEqualNP.Outside.L_lib_15051 :
+    let edges : List (Nat × Nat) := [(0,7),(0,8),(0,10),(1,3),(1,5),(1,8),(1,12),(2,7),(2,10),(2,13),(3,4),(3,5),(3,6),(3,9),(3,10),(3,13),(4,9),(4,11),(5,7),(5,10),(5,11),(5,13),(6,11),(7,8),(7,12),(7,13),(8,10),(8,13),(9,10),(9,11),(10,11),(10,13),(11,13),(12,13)]; let x : List Int := [3,-3,1,3,0,1,-1,-3,-1,-3,2,3,-1,3]; let val := fun (i : Nat) => x.getD i 0; let a := edges.foldl (fun (s : Int) e => s + 2 * val e.1 * val e.2) 0; let d := edges.foldl (fun (s : Int) e => s + val e.1 ^ 2 + val e.2 ^ 2) 0; let q := x.foldl (fun (s : Int) y => s + y ^ 2) 0; let bh := fun (r : Int) => (r ^ 2 - 1) * q + d - r * a; let left : List Nat := [1,3,7,8,9,11,12]; let right : List Nat := [0,1,6,9,10,12,13]; let sizeOK := fun (s : List Nat) => s.length = 7 ∧ s.Nodup ∧ s.all (fun v => v < 14) = true; let boundary := fun (s : List Nat) => (edges.filter (fun e => s.contains e.1 != s.contains e.2)).length; bh 2 = (637 : Int) ∧ bh 4 = (1529 : Int) ∧ bh 2 < bh 4 ∧ sizeOK left ∧ sizeOK right ∧ boundary left = 21 ∧ boundary right = 22 ∧ boundary left < boundary right := by
+  decide +kernel
