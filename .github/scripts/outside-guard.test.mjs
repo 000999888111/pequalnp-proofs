@@ -207,7 +207,7 @@ test('gap kind: a refutation step is judged as a refutation', () => { assert.equ
 test('gap kind: an unknown kind is refused', () => { assert.throws(() => checkGapKind(krow('prove'), pick632, KF), /unknown kind/); });
 test('gap kind: a run of kind refute on a refutation step passes', () => { assert.equal(checkGapKind(krow('refute'), pick632, KF, 'refute').kind, 'refute'); });
 test('gap kind: a run of kind check on a refutation step is refused', () => { assert.throws(() => checkGapKind(krow('refute'), pick632, KF, 'check'), /the desk posts gap L-meta-632 as kind refute/); });
-test('gap kind: a run of kind refute on a check step is refused', () => { assert.throws(() => checkGapKind(krow(undefined), pick632, KF, 'refute'), /as kind check/); });
+test('gap kind: a run of kind refute on a check step is admitted as a refutation (P0 6b134049)', () => { assert.equal(checkGapKind(krow(undefined), pick632, KF, 'refute').kind, 'refute'); assert.equal(checkGapKind(krow('check'), pick632, KF, 'refute').kind, 'refute'); });
 
 // A reduction of a posted step S: lean/PEqualNP/Outside/R_<gap>_<n>.lean, kind reduce, and the desk's
 // row of S carries reductions: true (dark: absent means refused).
@@ -779,10 +779,11 @@ import { parseLsTree, MAX_LISTING, checkPr as checkPrL } from './outside-guard.m
     ['a group-writable old mode', rec('100664', 'blob', blob, 60)],
   ]) test(`listing: ${name} at the path refuses`, () => { assert.throws(() => judge(line), /must be a plain file/); });
   test('listing: a different object id refuses', () => { assert.throws(() => judge(rec('100644', 'blob', other, 60)), /disagree about the content/); });
-  test('listing: an empty file, and one over 512 KiB, refuse', () => {
+  test('listing: an empty file, and one over 16 MiB, refuse; 512 KiB + 1 passes this stage (the gap step holds the row to its own limit)', () => {
     assert.throws(() => judge(rec('100644', 'blob', blob, 0)), /between 1 and/);
-    assert.throws(() => judge(rec('100644', 'blob', blob, 524289)), /between 1 and/);
-    assert.equal(judge(rec('100644', 'blob', blob, 524288)).size, 524288);
+    assert.throws(() => judge(rec('100644', 'blob', blob, 16777217)), /between 1 and/);
+    assert.equal(judge(rec('100644', 'blob', blob, 16777216)).size, 16777216);
+    assert.equal(judge(rec('100644', 'blob', blob, 524289)).size, 524289);
   });
   test('listing: two entries for the path refuse', () => { assert.throws(() => judge(rec('100644', 'blob', blob, 60).repeat(2)), /not in the tree of the head commit/); });
   test('listing: an entry for another path is not the file', () => { assert.throws(() => judge(rec('100644', 'blob', blob, 60, `${KF}x`)), /not in the tree/); });
@@ -820,5 +821,32 @@ import { parseLsTree, MAX_LISTING, checkPr as checkPrL } from './outside-guard.m
       const r = run(content);
       assert.equal(r.status, 1, r.stdout); assert.match(r.stdout, /^REFUSED: /); assert.match(r.stdout, why); assert.doesNotMatch(r.stdout, /GUARD OK/);
     }
+  });
+}
+
+// (CERT-ROUTE CAP, P0 6b13476e) the size a row admits: 512 KiB, or 16 MiB only when its import list names a certificate-route link module
+{
+  const { maxBytesOf, MAX_BYTES, ROUTE_MAX_BYTES } = await import('./outside-guard.mjs');
+  test('cert-route cap: an ordinary row admits 512 KiB', () => {
+    assert.equal(maxBytesOf(['PEqualNP.Defs']), MAX_BYTES); assert.equal(maxBytesOf([]), MAX_BYTES); assert.equal(maxBytesOf(undefined), MAX_BYTES);
+    assert.equal(maxBytesOf(['PEqualNP.Library.LRAT.Checker']), MAX_BYTES);   // the checker alone opens nothing: only a link module does
+    assert.equal(maxBytesOf(['PEqualNP.Library.LRAT.LinkNotX']), MAX_BYTES);  // exact names, never a prefix
+  });
+  test('cert-route cap: a row importing a link module admits 16 MiB', () => {
+    for (const m of ['PEqualNP.Library.LRAT.LinkNot', 'PEqualNP.Library.LRAT.LinkN2', 'PEqualNP.Library.LRAT.LinkSize6'])
+      assert.equal(maxBytesOf(['PEqualNP.Defs', m]), ROUTE_MAX_BYTES);
+    assert.equal(ROUTE_MAX_BYTES, 16 * 1024 * 1024); assert.equal(MAX_BYTES, 512 * 1024);
+  });
+  // The imports check reads the judged file whole: it holds the file to the size its row admits, not to 512 KiB alone.
+  test('cert-route cap: the imports check admits a file over 512 KiB only for a row importing a link module', async () => {
+    const { checkProofFile: cpf } = await import('./outside-guard.mjs');
+    const link = 'PEqualNP.Library.LRAT.LinkNot';
+    const head = `import Mathlib\nimport ${link}\n\ntheorem PEqualNP.Outside.L_x_1 : True := trivial\n`;
+    const big = (n) => new TextEncoder().encode(head + '\n'.repeat(n - head.length));   // n bytes, all ASCII
+    const f600k = big(600 * 1000), f17m = big(17 * 1000 * 1000);
+    assert.equal(f600k.length, 600000);
+    assert.throws(() => cpf(f600k, ['PEqualNP.Defs'], 'PEqualNP.Outside.L_x_1'), /the file is larger than 524288 bytes/);
+    assert.deepEqual(cpf(f600k, [link], 'PEqualNP.Outside.L_x_1'), ['Mathlib', link]);
+    assert.throws(() => cpf(f17m, [link], 'PEqualNP.Outside.L_x_1'), /the file is larger than 16777216 bytes/);
   });
 }

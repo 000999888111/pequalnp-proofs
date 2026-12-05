@@ -45,7 +45,7 @@ LINE_CODES = (("a column-0 line that is not an allowed command", "COL0"), ("a wo
               ("letters that look like Latin ones", "LOOK"), ("a comment marker inside the line", "MARK"),
               ("a link or an address inside a comment", "LINK"), ("a comment that addresses a reader or asks for an action", "ADDR"),
               ("a comment line longer than 400 characters", "LONGC"), ("an import outside Mathlib and the project", "IMPORT"))
-FILE_CODES = (("larger than 512 KiB", "SIZE"), ("control characters in the file", "CTRL"),
+FILE_CODES = (("larger than 512 KiB", "SIZE"), ("larger than 16 MiB", "SIZE"), ("control characters in the file", "CTRL"),
               ("invisible or direction-changing characters", "INVIS"), ("a block comment is never closed", "OPENC"),
               ("more than 20,000 characters of comments", "MANYC"), ("no theorem in the file", "NOTHM"))
 CODES = tuple(c for _, c in LINE_CODES) + tuple(c for _, c in FILE_CODES) + ("OTHER", "FILE", "UTF8", "UNREAD", "TERM1", "ERROR")
@@ -159,11 +159,23 @@ def shape(n, codes, lines, starts, cm):
         j -= 1
     return [n, '+'.join(sorted(codes)), first, prev]
 
-def assess(raw):
+# (CERT-ROUTE CAP, P0 6b13476e) The size the check job admitted, as tools/read-parse.sh wrote it into the jail beside the
+# file (/jail/in/maxbytes): 16777216 for a step whose desk row imports a certificate-route link module, else 524288. A
+# missing, unreadable or other value is 524288, so the screen can only stay as strict as before.
+DEFAULT_MAX_BYTES = 524288
+ROUTE_MAX_BYTES = 16777216
+def max_bytes_beside(path):
+    try:
+        with open(os.path.join(os.path.dirname(path), 'maxbytes'), 'rb') as h: value = h.read(64)
+    except OSError:
+        return DEFAULT_MAX_BYTES
+    return ROUTE_MAX_BYTES if value.strip() == b'16777216' else DEFAULT_MAX_BYTES
+
+def assess(raw, max_bytes=DEFAULT_MAX_BYTES):
     rd = load_reader()
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        code = rd.read_bytes(raw, True)
+        code = rd.read_bytes(raw, True, max_bytes)
     out = buf.getvalue()
     if code == 0 and out.startswith('PLAIN'): return set(), []
     if code != 1: return set(), [[0, 'UNREAD', 'empty', 'empty']]
@@ -213,7 +225,7 @@ def result(got, shapes, judge):
 def decide(path, judge):
     try:
         with open(path, 'rb') as source:
-            got, shapes = assess(source.read())
+            got, shapes = assess(source.read(), max_bytes_beside(path))
     except OSError:
         return 'HOLD', [], [[0, 'UNREAD', 'empty', 'empty']]
     return result(got, shapes, judge)
@@ -249,7 +261,7 @@ def decision(args, version):
             raw = source.read()
     except OSError:
         return state('HOLD', [], [[0, 'UNREAD', 'empty', 'empty']])
-    got, shapes = assess(raw)
+    got, shapes = assess(raw, max_bytes_beside(path))
     baseline = state(*result(got, shapes, judge))
     trial = baseline.copy()
     # Work on every original finding, before shape truncation. Recheck the

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Read an outside proof file as TEXT and say whether it is only declarations and proofs.
 
-    python3 -I tools/outside-read.py <file saved from a pull request>
+    python3 -I tools/outside-read.py <file saved from a pull request> [--all] [--max-bytes 524288|16777216]
 
 A FIRST FILTER, not what makes an outside file safe: that is the sandbox it is built in and the
 checker's own rules. It never builds, imports or executes anything: it reads bytes.
@@ -240,15 +240,21 @@ def m_pieces_hit(line):
     return any(COMMENT_ADDRESS.fullmatch(p) or L_REQUEST.fullmatch(p) for n in M_NAME.findall(line) for p in name_pieces(n))
 import unicodedata
 
-def main(path):
+# (CERT-ROUTE CAP, P0 6b13476e) The size a file may have: 512 KiB, or 16 MiB for a step whose desk row imports a
+# certificate-route link module (the runner passes the size its check job admitted). Only these two values exist.
+DEFAULT_MAX_BYTES = 512 * 1024
+MAX_BYTES_NAMES = {512 * 1024: '512 KiB', 16 * 1024 * 1024: '16 MiB'}
+
+def main(path, max_bytes=DEFAULT_MAX_BYTES):
     try:
         with open(path, 'rb') as source: raw = source.read()
     except OSError as e: print(f'UNREADABLE: {e}'); return 2
-    return read_bytes(raw, '--all' in sys.argv)
+    return read_bytes(raw, '--all' in sys.argv, max_bytes)
 
-def read_bytes(raw, all_flags):
+def read_bytes(raw, all_flags, max_bytes=DEFAULT_MAX_BYTES):
+    if max_bytes not in MAX_BYTES_NAMES: raise ValueError('max_bytes must be 524288 or 16777216')
     flags = []
-    if len(raw) > 512 * 1024: flags.append('larger than 512 KiB')
+    if len(raw) > max_bytes: flags.append(f'larger than {MAX_BYTES_NAMES[max_bytes]}')
     # (i), red team 01:07Z: a carriage return immediately before a line feed is a line ending and is dropped before
     # reading; any other control character, a lone carriage return included, still flags.
     raw = raw.replace(b'\r\n', b'\n')
@@ -412,5 +418,11 @@ def read_bytes(raw, all_flags):
 
 if __name__ == '__main__':
     args = [a for a in sys.argv[1:] if a != '--all']
+    max_bytes = DEFAULT_MAX_BYTES
+    if '--max-bytes' in args:
+        i = args.index('--max-bytes')
+        value = args[i + 1] if i + 1 < len(args) else ''
+        if value not in ('524288', '16777216'): print(__doc__); sys.exit(2)
+        max_bytes = int(value); del args[i:i + 2]
     if len(args) != 1: print(__doc__); sys.exit(2)
-    sys.exit(main(args[0]))
+    sys.exit(main(args[0], max_bytes))

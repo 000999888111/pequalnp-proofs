@@ -76,6 +76,8 @@ jobs:
     outputs:
       record: ${{ steps.verdict.outputs.record }}
       read_origin: ${{ steps.verdict.outputs.read_origin }}
+      # (CERT-ROUTE CAP) the size the desk row admits, 524288 or 16777216, written by the gap step; the read job takes it.
+      max_bytes: ${{ steps.gap.outputs.max_bytes }}
     env:
       # Inputs are free text typed by whoever starts the run. They reach the scripts only as
       # environment variables, and the next step refuses anything but digits and a plain id.
@@ -176,7 +178,7 @@ jobs:
           fi
           # HEAD ENTRY END
           # One place decides: exactly one file, added, under lean/PEqualNP/Outside/, the allowed
-          # name (so no path can climb out with ..), a plain file, at most 512 KiB, nothing else.
+          # name (so no path can climb out with ..), a plain file, at most 16 MiB (the gap step holds the row to its own limit), nothing else.
           # THE GUARD MUST SHOW ITS WORK (2026-11-26): a call passes only on exit 0 AND its fixed last line
           # "GUARD OK: <mode>"; anything else, silence included, stops the run.
           guard() { local out; out=$(node "$W/base/.github/scripts/outside-guard.mjs" "$@") || { printf '%s\n' "$out"; exit 1; }
@@ -225,14 +227,15 @@ jobs:
           blob=$(cat "$W/in/pr.blob")
           # The content is fetched by its hash, as bytes, into a plain file this run creates.
           # Whatever the pull request made of the path (a link, a mode), only bytes arrive.
-          curl -sSf --proto '=https' --max-redirs 0 --max-filesize 524288 --retry 3 --retry-all-errors \
+          curl -sSf --proto '=https' --max-redirs 0 --max-filesize 16777216 --retry 3 --retry-all-errors \
             -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw+json" \
             -H "X-GitHub-Api-Version: 2022-11-28" -o "$W/in/proof.lean" "$API/repos/$GITHUB_REPOSITORY/git/blobs/$blob"
-          [ "$(wc -c < "$W/in/proof.lean")" -le 524288 ] || { echo "REFUSED: the file is larger than 512 KiB"; exit 1; }
+          [ "$(wc -c < "$W/in/proof.lean")" -le 16777216 ] || { echo "REFUSED: the file is larger than 16 MiB"; exit 1; }   # (CERT-ROUTE CAP) the row's own limit is checked after the gap step
           # The bytes must be the ones the pull request names.
           [ "$(git hash-object "$W/in/proof.lean")" = "$blob" ] || { echo "REFUSED: the downloaded bytes are not the file of the pull request"; exit 1; }
 
       - name: The posted statement for the gap, and the import rule
+        id: gap
         run: |
           set -eu
           exec > >(tee -a "$RUNNER_TEMP/steps.log") 2>&1   # kept for the verdict step
@@ -251,6 +254,11 @@ jobs:
           # The kind is the desk's, never the caller's alone: a refutation run is only for a refutation step,
           # and a refutation step is only judged as one; a reduction run only for a step open to reductions.
           [ "$(cat "$W/in/gap.kind")" = "${KIND:-check}" ] || { echo "REFUSED: the run's kind is not the kind the desk posts for this step"; exit 1; }
+          # (CERT-ROUTE CAP, P0 6b13476e) the size this row admits: 512 KiB, or 16 MiB when the desk row imports a certificate-route link module.
+          [ "$(wc -c < "$W/in/proof.lean")" -le "$(cat "$W/in/gap.maxbytes")" ] || { echo "REFUSED: the file is larger than this step admits ($(cat "$W/in/gap.maxbytes") bytes)"; exit 1; }
+          # The read job holds its fetch and its reader to the same limit (job output max_bytes; only the two values pass).
+          case "$(cat "$W/in/gap.maxbytes")" in 524288|16777216) echo "max_bytes=$(cat "$W/in/gap.maxbytes")" >> "$GITHUB_OUTPUT" ;;
+            *) echo "FAULT: the guard wrote a size limit that is neither 524288 nor 16777216; nothing was judged"; exit 1 ;; esac
           # Before anything is built: the file may import Mathlib and the modules the gap lists,
           # and every helper sits inside the file's own namespace (named from its path).
           guard imports "$W/in/proof.lean" "$W/in/imports.json" "$(cat "$W/in/pr.file")" "$(cat "$W/in/gap.kind")"
@@ -1097,6 +1105,9 @@ jobs:
       GAP: ${{ inputs.gap }}
       CHECK_RECORD: ${{ needs.check.outputs.record }}
       CHECK_ORIGIN: ${{ needs.check.outputs.read_origin }}
+      # (CERT-ROUTE CAP) the size the check job's gap step admitted; every use takes only 524288 or 16777216, anything else is 524288.
+      # tools/read-parse.sh reads it from this variable too and writes it into the jail as in/maxbytes.
+      READ_MAX_BYTES: ${{ needs.check.outputs.max_bytes }}
       READ: ${{ inputs.read }}
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       API: https://api.github.com
@@ -1165,10 +1176,11 @@ jobs:
             || { echo "READ-JOB: the pull request did not pass the guard; no receipt"; exit 1; }
           blob=$(cat "$W/in/pr.blob")
           printf '%s' "$blob" | grep -Eqx '[0-9a-f]{40}' || { echo "READ-JOB: no content hash; no receipt"; exit 1; }
-          curl -sSf --proto '=https' --max-redirs 0 --max-filesize 524288 --retry 3 --retry-all-errors \
+          case "${READ_MAX_BYTES:-}" in 16777216) max=16777216; maxname='16 MiB' ;; *) max=524288; maxname='512 KiB' ;; esac
+          curl -sSf --proto '=https' --max-redirs 0 --max-filesize "$max" --retry 3 --retry-all-errors \
             -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw+json" \
             -H "X-GitHub-Api-Version: 2022-11-28" -o "$W/rd/proof.lean" "$API/repos/$GITHUB_REPOSITORY/git/blobs/$blob"
-          [ "$(wc -c < "$W/rd/proof.lean")" -le 524288 ] || { echo "READ-JOB: larger than 512 KiB; no receipt"; exit 1; }
+          [ "$(wc -c < "$W/rd/proof.lean")" -le "$max" ] || { echo "READ-JOB: larger than $maxname; no receipt"; exit 1; }
           [ "$(git hash-object "$W/rd/proof.lean")" = "$blob" ] || { echo "READ-JOB: the bytes are not the named blob; no receipt"; exit 1; }
           chmod 0444 "$W/rd/proof.lean"
 

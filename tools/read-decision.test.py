@@ -13,10 +13,11 @@ HEAD = 'import Mathlib\nimport PEqualNP.Defs\n\nnamespace PEqualNP.Outside\n\n'
 TAIL = '\ntheorem L_x_1 : True := trivial\n\nend PEqualNP.Outside\n'
 VOCAB = json.loads(subprocess.run([sys.executable, '-I', RD, '--vocab'], capture_output=True, text=True).stdout)
 
-def run(body, judge=TESTED, raw=None):
+def run(body, judge=TESTED, raw=None, maxbytes=None):
     with tempfile.TemporaryDirectory() as d:
         f = os.path.join(d, 'L_x_1.lean')
         put(f, raw if raw is not None else (HEAD + body + TAIL).encode(), 'wb')
+        if maxbytes is not None: put(os.path.join(d, 'maxbytes'), maxbytes, 'wb')
         r = subprocess.run([sys.executable, '-I', '-S', RD, f, judge], capture_output=True, text=True, timeout=120)
     assert r.returncode == 0 and r.stderr == '', (r.returncode, r.stderr[:200])
     lines = r.stdout.split('\n')
@@ -66,6 +67,17 @@ class Decision(unittest.TestCase):
         o = self.check(None, 'HOLD', raw=(HEAD + TAIL).encode() + b'\xff\xfe')
         self.assertEqual(o['shapes'], [[0, 'UTF8', 'empty', 'empty']])
     def test_no_theorem_holds(self): self.check(None, 'HOLD', raw=b'import Mathlib\n')
+    def test_size_follows_the_admitted_limit_beside_the_file(self):
+        # (CERT-ROUTE CAP) tools/read-parse.sh writes in/maxbytes beside in/proof.lean: 16777216 lifts the size flag to 16 MiB;
+        # absent or any other value is 512 KiB. A 600 KB certificate-shaped file is plain only under 16777216.
+        rows = '  [12, -345, 678, 0, 9012, -3456, 0],\n' * 15700
+        raw = (HEAD + 'def cert : List (List Int) := [\n' + rows + '  [0]]\n' + TAIL).encode()
+        self.assertTrue(524288 < len(raw) < 600_001)
+        for maxbytes, decision in ((None, 'HOLD'), (b'16777216\n', 'PLAIN'), (b'16777216x\n', 'HOLD')):
+            with self.subTest(maxbytes=maxbytes):
+                out, o = run(None, raw=raw, maxbytes=maxbytes); closed(self, o)
+                self.assertEqual(o['decision'], decision, out)
+                if decision == 'HOLD': self.assertEqual(o['shapes'], [[0, 'SIZE', 'empty', 'empty']])
     def test_every_failing_line_is_named_and_bounded(self):
         o = self.check('theorem b : 1 = 1 := by\n' + 'rfl\n' * 100, 'HOLD')
         self.assertEqual(len(o['shapes']), 32); self.assertEqual(o['nshapes'], 100)

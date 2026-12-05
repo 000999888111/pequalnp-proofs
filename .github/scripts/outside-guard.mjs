@@ -70,6 +70,12 @@ export function checkFileKind(file, kind) {
 export const GAP_RE = /^L-[a-z0-9]+(-[a-z0-9]+)*$/;
 export const MODULE_RE = /^PEqualNP(\.[A-Za-z][A-Za-z0-9_]*)+$/;
 export const MAX_BYTES = 512 * 1024;
+// (CERT-ROUTE CAP, P0 6b13476e, og-checker-oncall 5 Dec) A file of the certificate route carries its LRAT certificate as data: even the
+// smallest six-input refutation is ~800 KB of tokens. The pull request may be up to ROUTE_MAX_BYTES; after the gap is read, a file larger
+// than MAX_BYTES passes only when the desk row's import list names a first-party link module of the route (gap.maxbytes, below).
+export const ROUTE_MAX_BYTES = 16 * 1024 * 1024;
+export const ROUTE_MODULES = ['PEqualNP.Library.LRAT.LinkNot', 'PEqualNP.Library.LRAT.LinkN2', 'PEqualNP.Library.LRAT.LinkSize6'];
+export const maxBytesOf = (imports) => (Array.isArray(imports) && imports.some((m) => ROUTE_MODULES.includes(m)) ? ROUTE_MAX_BYTES : MAX_BYTES);
 const SHA_RE = /^[0-9a-f]{40}$/;
 const LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(\[bot\])?$/;
 
@@ -157,7 +163,7 @@ export function checkPr(pr, files, tree, repo, defaultBranch) {
   const e = entries[0];
   if (e.type !== 'blob' || e.mode !== '100644') refuse('the file must be a plain file (not a link, not executable)');
   if (e.sha !== f.sha) refuse('the file list and the tree disagree about the content');
-  if (!Number.isInteger(e.size) || e.size < 1 || e.size > MAX_BYTES) refuse(`the file must be between 1 and ${MAX_BYTES} bytes`);
+  if (!Number.isInteger(e.size) || e.size < 1 || e.size > ROUTE_MAX_BYTES) refuse(`the file must be between 1 and ${ROUTE_MAX_BYTES} bytes`);   // (CERT-ROUTE CAP) the gap step holds every other row to MAX_BYTES
   return { file: f.filename, module: moduleOf(f.filename), head, blob: f.sha, author, size: e.size };
 }
 
@@ -304,6 +310,11 @@ export function checkGap(gaps, pick, file, want) {
     if (kind !== 'check') refuse(`gap ${g.id} is posted as a ${kind} step; a run of kind surplus judges only a second proof of a step posted to be proved`);
     return { id: g.id, statement: g.statement, imports, kind: 'surplus' };
   }
+  // A REFUTATION OF A STEP POSTED TO BE PROVED (P0 6b134049, 4 Dec: 23 contributor refutations of prove units were judged as
+  // proofs and REJECTED). A run of kind refute is admitted on a check step: the checker's refute kind proves that the file's
+  // theorem is exactly the negation of the desk's own statement for the step (tools/check-lean.mjs, rule 4), so soundness
+  // does not move; only which of the two verdicts the run may reach. The reverse (check on a refute step) stays refused.
+  if (want === 'refute' && kind === 'check') return { id: g.id, statement: g.statement, imports, kind: 'refute' };
   if (want !== undefined && !reduce && want !== kind) refuse(`the run's kind is ${want}, and the desk posts gap ${g.id} as kind ${kind}`);
   if (!reduce) return { id: g.id, statement: g.statement, imports, kind };
   // A REDUCTION (dark until the desk opens a step to it): the theorem is T1 -> ... -> Tk -> S, so
@@ -372,8 +383,8 @@ export function checkImports(bytes, allowed) {
 }
 
 // The text of the file's bytes. What cannot be read as text is refused at once, alone.
-const textOf = (bytes) => {
-  if (bytes.length > MAX_BYTES) refuse(`the file is larger than ${MAX_BYTES} bytes`);
+const textOf = (bytes, max = MAX_BYTES) => {
+  if (bytes.length > max) refuse(`the file is larger than ${max} bytes`);
   let text;
   try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { return refuse('the file is not UTF-8 text'); }
   if (text.includes('\0')) refuse('the file holds a NUL byte');
@@ -388,8 +399,8 @@ const plainChars = (text) => {
   if (INVISIBLE.test(text)) refuse('the file holds invisible or direction-changing characters');
 };
 
-function importProblems(bytes, allowed, problems) {
-  const text = textOf(bytes);
+function importProblems(bytes, allowed, problems, max = MAX_BYTES) {
+  const text = textOf(bytes, max);
   const lines = text.split('\n').map((l) => l.replace(/\r$/, ''));
   const ok = typeof allowed === 'function' ? { has: allowed } : new Set(allowed);
   const seen = [];
@@ -592,7 +603,9 @@ function namespaceProblems(text, module, problems) {
 // read the same text, and every problem of all three is refused at once, in file order.
 export function checkProofFile(bytes, allowed, module) {
   const problems = [];
-  const seen = importProblems(bytes, allowed, problems);
+  // (CERT-ROUTE CAP) the judged file is held to the size its row admits (allowed is the desk row's import list); an
+  // outside module read by the closure stays at MAX_BYTES (checkImports).
+  const seen = importProblems(bytes, allowed, problems, maxBytesOf(allowed));
   namespaceProblems(new TextDecoder().decode(bytes), module, problems);
   refuseAll(problems);
   return seen;
@@ -711,6 +724,7 @@ const main = () => {
     put(out, 'imports.json', JSON.stringify(g.imports));
     put(out, 'imports.txt', g.imports.map((m) => `${m}\n`).join(''));
     put(out, 'gap.kind', `${g.kind}\n`);
+    put(out, 'gap.maxbytes', `${maxBytesOf(g.imports)}\n`);   // (CERT-ROUTE CAP) the size this row admits
     // The kind the checker is called with (it knows check, refute and reduce only): a surplus run is checked as a check.
     put(out, 'checker.kind', `${g.kind === 'surplus' ? 'check' : g.kind}\n`);
   } else if (cmd === 'number' && a.length === 4) {
